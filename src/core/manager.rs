@@ -1,21 +1,24 @@
-// Manage a mihomo core process: generate config, launch with OS job-object
-// supervision, expose per-node mixed listeners, and validate exported configs.
+// Manage a mihomo core process: generate config with random API secret,
+// launch with OS process-tree supervision, expose per-node mixed listeners,
+// and validate exported configs.
 use crate::core::subscription::ProxyEntry;
-use crate::platform::{apply_no_window, ProcessGuard};
+use crate::platform::{
+    apply_no_window, configure_child_process, normalize_path_for_core, ProcessGuard,
+};
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use futures::stream::{FuturesUnordered, StreamExt};
+use rand::Rng;
 use serde::Serialize;
 use serde_yaml_ng::{Mapping, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 
@@ -39,6 +42,12 @@ pub fn get_free_ports(count: usize) -> Result<Vec<u16>> {
     Ok(ports)
 }
 
+fn generate_session_secret() -> String {
+    let mut rng = rand::thread_rng();
+    let bytes: [u8; 16] = rng.gen();
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
 async fn is_port_open(port: u16, timeout_ms: u64) -> bool {
     tokio::time::timeout(
         Duration::from_millis(timeout_ms),
@@ -55,17 +64,22 @@ pub struct ValidationResult {
     pub output: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CoreStartOptions {
+    pub ipv6: bool,
+}
+
 #[allow(dead_code)]
 pub struct StartedCore {
     pub port_map: HashMap<String, u16>,
     pub api_port: u16,
+    pub api_secret: String,
     pub mixed_port: u16,
-    pub log_path: PathBuf,
 }
 
 pub struct CoreManager {
     pub bin_path: PathBuf,
-    pub work_dir: PathBuf,
+    work_dir: Option<TempDir>,
     child: Option<Child>,
     guard: Option<ProcessGuard>,
     logs: Arc<Mutex<VecDeque<String>>>,
@@ -76,11 +90,9 @@ pub struct CoreManager {
 
 impl CoreManager {
     pub fn new(bin_path: impl Into<PathBuf>) -> Self {
-        let base_dir = std::env::temp_dir().join("nodepilot");
-        let work_dir = base_dir.join("core");
         Self {
             bin_path: bin_path.into(),
-            work_dir,
+            work_dir: None,
             child: None,
             guard: None,
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
@@ -92,7 +104,7 @@ impl CoreManager {
 
     pub fn push_log(logs: &Arc<Mutex<VecDeque<String>>>, line: &str) {
         let stamp = Utc::now().format("%H:%M:%S");
-        let formatted = format!("{} {}", stamp, line);
+        let formatted = format!("{} {}", stamp, crate::platform::redact(line));
         if let Ok(mut guard) = logs.lock() {
             guard.push_back(formatted);
             while guard.len() > MAX_LOG_LINES {
@@ -108,6 +120,7 @@ impl CoreManager {
             .unwrap_or_default()
     }
 
+    #[allow(dead_code)]
     pub fn is_running(&mut self) -> bool {
         if let Some(child) = self.child.as_mut() {
             if let Ok(Some(_)) = child.try_wait() {
@@ -119,33 +132,105 @@ impl CoreManager {
         self.started
     }
 
-    pub async fn start<F>(&mut self, proxies: &[ProxyEntry], mut log_cb: F) -> Result<StartedCore>
+    #[allow(dead_code)]
+    pub async fn start<F>(&mut self, proxies: &[ProxyEntry], log_cb: F) -> Result<StartedCore>
     where
         F: FnMut(String),
     {
-        if self.started {
+        self.start_with_options(proxies, &CoreStartOptions::default(), log_cb)
+            .await
+    }
+
+    pub async fn start_with_options<F>(
+        &mut self,
+        proxies: &[ProxyEntry],
+        opts: &CoreStartOptions,
+        mut log_cb: F,
+    ) -> Result<StartedCore>
+    where
+        F: FnMut(String),
+    {
+        anyhow::ensure!(!proxies.is_empty(), "没有可供内核加载的节点");
+        for attempt in 0..2 {
             self.stop().await;
+            if let Ok(mut logs) = self.logs.lock() {
+                logs.clear();
+            }
+            let result = self.try_start(proxies, opts, &mut log_cb).await;
+            let Err(error) = result else { return result };
+            self.stop().await;
+            let msg = error.to_string().to_lowercase();
+            if attempt == 1
+                || ![
+                    "address already in use",
+                    "only one usage",
+                    "端口未就绪",
+                    "bind:",
+                ]
+                .iter()
+                .any(|part| msg.contains(part))
+            {
+                return Err(error);
+            }
+            log_cb("监听端口冲突，正在重新分配端口…".into());
         }
+        unreachable!()
+    }
 
-        tokio::fs::create_dir_all(&self.work_dir).await?;
+    fn collect_log(&self, stream: impl AsyncRead + Unpin + Send + 'static) {
+        let logs = Arc::clone(&self.logs);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stream).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let line = line.trim();
+                if !line.is_empty() {
+                    Self::push_log(&logs, line);
+                }
+            }
+        });
+    }
 
-        let mixed_port = get_free_port()?;
-        let api_port = get_free_port()?;
-        let listener_ports = get_free_ports(proxies.len())?;
+    async fn try_start(
+        &mut self,
+        proxies: &[ProxyEntry],
+        opts: &CoreStartOptions,
+        log_cb: &mut impl FnMut(String),
+    ) -> Result<StartedCore> {
+        let dir = tempfile::Builder::new()
+            .prefix("nodepilot-core-")
+            .tempdir()?;
+        let work_dir = dir.path().to_owned();
+        self.work_dir = Some(dir);
+        // Hold all listeners across YAML generation to avoid collisions among roles.
+        let reservations = (0..proxies.len() + 2)
+            .map(|_| TcpListener::bind("127.0.0.1:0"))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let mixed_port = reservations[0].local_addr()?.port();
+        let api_port = reservations[1].local_addr()?.port();
+        let api_secret = generate_session_secret();
 
         let mut port_map: HashMap<String, u16> = HashMap::with_capacity(proxies.len());
         let mut listeners = Vec::with_capacity(proxies.len());
         let mut clean_proxies = Vec::with_capacity(proxies.len());
 
         for (i, proxy) in proxies.iter().enumerate() {
-            let port = listener_ports[i];
+            if port_map.contains_key(&proxy.name) {
+                continue;
+            }
+            let port = reservations[i + 2].local_addr()?.port();
             port_map.insert(proxy.name.clone(), port);
 
             let mut listener = Mapping::new();
-            listener.insert(Value::String("name".into()), Value::String(format!("np-{}", i)));
+            listener.insert(
+                Value::String("name".into()),
+                Value::String(format!("np-{}", i)),
+            );
             listener.insert(Value::String("type".into()), Value::String("mixed".into()));
             listener.insert(Value::String("port".into()), Value::Number(port.into()));
-            listener.insert(Value::String("listen".into()), Value::String("127.0.0.1".into()));
+            listener.insert(
+                Value::String("listen".into()),
+                Value::String("127.0.0.1".into()),
+            );
             listener.insert(Value::String("udp".into()), Value::Bool(false));
             listener.insert(
                 Value::String("proxy".into()),
@@ -155,74 +240,40 @@ impl CoreManager {
             clean_proxies.push(Value::Mapping(proxy.raw.clone()));
         }
 
-        let config = build_runtime_config(mixed_port, api_port, clean_proxies, listeners);
+        let config = build_runtime_config(
+            mixed_port,
+            api_port,
+            &api_secret,
+            opts.ipv6,
+            clean_proxies,
+            listeners,
+        );
         let yaml_text = serde_yaml_ng::to_string(&config)?;
-        let config_path = self.work_dir.join("config.yaml");
+        let config_path = work_dir.join("config.yaml");
         tokio::fs::write(&config_path, yaml_text).await?;
 
-        let log_path = self.work_dir.join("core.log");
-        let _ = tokio::fs::remove_file(&log_path).await;
-
+        let work_dir_arg = normalize_path_for_core(&work_dir);
         let mut cmd = Command::new(&self.bin_path);
-        cmd.args(["-d", &self.work_dir.to_string_lossy()])
+        cmd.args(["-d", &work_dir_arg])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        apply_no_window(&mut cmd);
+        configure_child_process(&mut cmd);
 
+        drop(reservations);
         let mut child = cmd
             .spawn()
             .with_context(|| format!("启动 mihomo 失败: {}", self.bin_path.display()))?;
 
         let guard = child.id().and_then(ProcessGuard::attach);
 
-        let log_file = Arc::new(Mutex::new(
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)
-                .ok(),
-        ));
-
         if let Some(stdout) = child.stdout.take() {
-            let logs = Arc::clone(&self.logs);
-            let lf = Arc::clone(&log_file);
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    if let Ok(mut f) = lf.lock() {
-                        if let Some(file) = f.as_mut() {
-                            let _ = writeln!(file, "{}", line);
-                        }
-                    }
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        Self::push_log(&logs, trimmed);
-                    }
-                }
-            });
+            self.collect_log(stdout);
         }
-
         if let Some(stderr) = child.stderr.take() {
-            let logs = Arc::clone(&self.logs);
-            let lf = Arc::clone(&log_file);
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    if let Ok(mut f) = lf.lock() {
-                        if let Some(file) = f.as_mut() {
-                            let _ = writeln!(file, "{}", line);
-                        }
-                    }
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        Self::push_log(&logs, trimmed);
-                    }
-                }
-            });
+            self.collect_log(stderr);
         }
-
         self.child = Some(child);
         self.guard = guard;
         self.api_port = Some(api_port);
@@ -240,7 +291,8 @@ impl CoreManager {
             if let Some(child) = self.child.as_mut() {
                 if let Ok(Some(status)) = child.try_wait() {
                     self.started = false;
-                    let recent: Vec<String> = self.get_logs().into_iter().rev().take(12).rev().collect();
+                    let recent: Vec<String> =
+                        self.get_logs().into_iter().rev().take(12).rev().collect();
                     return Err(anyhow!(
                         "mihomo 启动即退出 (code={:?})。日志:\n{}",
                         status.code(),
@@ -288,15 +340,25 @@ impl CoreManager {
             .cloned()
             .collect();
         if !missing.is_empty() {
-            Self::push_log(&self.logs, &format!("警告: {} 个监听端口未就绪", missing.len()));
+            let msg = format!(
+                "警告: {} 个监听端口未就绪（可能存在端口竞争或节点配置错误）",
+                missing.len()
+            );
+            Self::push_log(&self.logs, &msg);
+            log_cb(msg);
             for name in missing {
                 port_map.remove(&name);
             }
         }
 
+        anyhow::ensure!(
+            !port_map.is_empty(),
+            "所有节点监听端口未就绪，请检查内核是否支持 listeners"
+        );
         log_cb(format!(
-            "内核已启动: API {}, 可用节点端口 {}/{}",
+            "内核已启动: API {} (IPv6={}), 可用节点端口 {}/{}",
             api_port,
+            if opts.ipv6 { "开" } else { "关" },
             port_map.len(),
             proxies.len()
         ));
@@ -304,19 +366,22 @@ impl CoreManager {
         Ok(StartedCore {
             port_map,
             api_port,
+            api_secret,
             mixed_port,
-            log_path,
         })
     }
 
     pub async fn stop(&mut self) {
         self.started = false;
-        // Dropping the Job Object on Windows immediately kills the child tree.
+        // Dropping the Job Object (Windows) or Unix ProcessGuard kills the child tree.
         self.guard = None;
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill().await;
+            let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         }
+        self.work_dir.take();
+        self.api_port = None;
+        self.mixed_port = None;
     }
 }
 
@@ -330,26 +395,25 @@ impl Drop for CoreManager {
 }
 
 /// Validate a YAML configuration using the real mihomo binary (`mihomo -d <dir> -t`).
-pub async fn validate_config_with_core(bin_path: &Path, yaml_content: &str) -> Result<ValidationResult> {
-    let uniq = format!(
-        "nodepilot-validate-{}-{}",
-        std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    );
-    let scratch_dir = std::env::temp_dir().join(uniq);
-    tokio::fs::create_dir_all(&scratch_dir).await?;
-    let cfg_path = scratch_dir.join("config.yaml");
+pub async fn validate_config_with_core(
+    bin_path: &Path,
+    yaml_content: &str,
+) -> Result<ValidationResult> {
+    let scratch_dir = tempfile::Builder::new()
+        .prefix("nodepilot-validate-")
+        .tempdir()?;
+    let cfg_path = scratch_dir.path().join("config.yaml");
     tokio::fs::write(&cfg_path, yaml_content).await?;
-
+    let scratch_arg = normalize_path_for_core(scratch_dir.path());
     let mut cmd = Command::new(bin_path);
-    cmd.args(["-d", &scratch_dir.to_string_lossy(), "-t"])
+    cmd.args(["-d", &scratch_arg, "-t"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     apply_no_window(&mut cmd);
 
     let res = tokio::time::timeout(Duration::from_secs(30), cmd.output()).await;
-    let _ = tokio::fs::remove_dir_all(&scratch_dir).await;
 
     let output = res
         .map_err(|_| anyhow!("mihomo -t 校验超时"))?
@@ -360,6 +424,7 @@ pub async fn validate_config_with_core(bin_path: &Path, yaml_content: &str) -> R
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    let combined = crate::platform::redact(&combined);
     let significant: Vec<&str> = combined
         .lines()
         .map(str::trim)
@@ -384,6 +449,8 @@ pub async fn validate_config_with_core(bin_path: &Path, yaml_content: &str) -> R
 fn build_runtime_config(
     mixed_port: u16,
     api_port: u16,
+    api_secret: &str,
+    ipv6: bool,
     proxies: Vec<Value>,
     listeners: Vec<Value>,
 ) -> Value {
@@ -392,13 +459,14 @@ fn build_runtime_config(
     root.insert("allow-lan".into(), Value::Bool(false));
     root.insert("mode".into(), Value::String("rule".into()));
     root.insert("log-level".into(), Value::String("warning".into()));
-    root.insert("ipv6".into(), Value::Bool(false));
+    root.insert("ipv6".into(), Value::Bool(ipv6));
     root.insert("unified-delay".into(), Value::Bool(true));
     root.insert("tcp-concurrent".into(), Value::Bool(true));
     root.insert(
         "external-controller".into(),
         Value::String(format!("127.0.0.1:{}", api_port)),
     );
+    root.insert("secret".into(), Value::String(api_secret.to_string()));
     root.insert("external-ui".into(), Value::String(String::new()));
 
     let mut profile = Mapping::new();
@@ -408,9 +476,12 @@ fn build_runtime_config(
 
     let mut dns = Mapping::new();
     dns.insert("enable".into(), Value::Bool(true));
-    dns.insert("ipv6".into(), Value::Bool(false));
+    dns.insert("ipv6".into(), Value::Bool(ipv6));
     dns.insert("enhanced-mode".into(), Value::String("fake-ip".into()));
-    dns.insert("fake-ip-range".into(), Value::String("198.18.0.1/16".into()));
+    dns.insert(
+        "fake-ip-range".into(),
+        Value::String("198.18.0.1/16".into()),
+    );
     dns.insert(
         "default-nameserver".into(),
         Value::Sequence(vec![
@@ -436,4 +507,37 @@ fn build_runtime_config(
     );
 
     Value::Mapping(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stop_removes_only_its_own_workspace() {
+        let mut m = CoreManager::new("unused");
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("config.yaml");
+        std::fs::write(&file, "demo").unwrap();
+        m.work_dir = Some(tmp);
+        m.stop().await;
+        assert!(!file.exists());
+        m.stop().await;
+    }
+
+    #[test]
+    fn test_runtime_config_has_secret_and_ipv6() {
+        let cfg = build_runtime_config(7890, 9090, "deadbeef", true, vec![], vec![]);
+        let map = cfg.as_mapping().unwrap();
+        assert_eq!(
+            map.get(Value::String("secret".into()))
+                .and_then(Value::as_str),
+            Some("deadbeef")
+        );
+        assert_eq!(
+            map.get(Value::String("ipv6".into()))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+    }
 }

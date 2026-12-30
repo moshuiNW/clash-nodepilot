@@ -2,8 +2,8 @@
 // Zero-OpenSSL HTTP CONNECT tunneling client on top of tokio + rustls + hyper.
 // Each request targets one mihomo listener port bound to exactly one proxy node.
 use bytes::Bytes;
-use futures::stream;
-use http_body_util::{BodyExt, Empty, StreamBody};
+use futures::stream::{self, FuturesUnordered, StreamExt};
+use http_body_util::{BodyExt, Empty, Full, StreamBody};
 use hyper::body::Frame;
 use hyper::client::conn::http1;
 use hyper::{Method, Request, Uri};
@@ -13,17 +13,44 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use url::Url;
 
 const MAX_HEADER_BUF: usize = 256 * 1024;
-const DEFAULT_UA: &str = "clash-nodepilot/2.0";
+const DEFAULT_UA: &str = concat!("clash-nodepilot/", env!("CARGO_PKG_VERSION"));
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelErrorKind {
+    None,
+    ProxyLayer,
+    Tls,
+    Timeout,
+    Http,
+    Aborted,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+struct TunnelErr {
+    kind: TunnelErrorKind,
+    message: String,
+}
+
+impl TunnelErr {
+    fn new(kind: TunnelErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
 
 /// Stream wrapper that yields leftover bytes read past the HTTP CONNECT header
 /// before delegating to the underlying TcpStream.
@@ -214,11 +241,16 @@ async fn connect_tunnel(
     is_https: bool,
     verify_tls: bool,
     connect_timeout: Duration,
-) -> Result<TunnelStream, String> {
+) -> Result<TunnelStream, TunnelErr> {
     let connect_fut = async move {
         let mut sock = TcpStream::connect(("127.0.0.1", proxy_port))
             .await
-            .map_err(|e| format!("代理端口连接失败: {}", e))?;
+            .map_err(|e| {
+                TunnelErr::new(
+                    TunnelErrorKind::ProxyLayer,
+                    format!("代理端口连接失败: {}", e),
+                )
+            })?;
         let _ = sock.set_nodelay(true);
 
         let authority = if target_host.contains(':') && !target_host.starts_with('[') {
@@ -230,26 +262,37 @@ async fn connect_tunnel(
             "CONNECT {} HTTP/1.1\r\nHost: {}\r\nProxy-Connection: keep-alive\r\n\r\n",
             authority, authority
         );
-        sock.write_all(req.as_bytes())
-            .await
-            .map_err(|e| format!("CONNECT 写入失败: {}", e))?;
+        sock.write_all(req.as_bytes()).await.map_err(|e| {
+            TunnelErr::new(
+                TunnelErrorKind::ProxyLayer,
+                format!("CONNECT 写入失败: {}", e),
+            )
+        })?;
 
         let mut head = Vec::with_capacity(512);
         let mut tmp = [0u8; 1024];
         let header_end = loop {
-            let n = sock
-                .read(&mut tmp)
-                .await
-                .map_err(|e| format!("CONNECT 读取失败: {}", e))?;
+            let n = sock.read(&mut tmp).await.map_err(|e| {
+                TunnelErr::new(
+                    TunnelErrorKind::ProxyLayer,
+                    format!("CONNECT 读取失败: {}", e),
+                )
+            })?;
             if n == 0 {
-                return Err("CONNECT 连接意外关闭".to_string());
+                return Err(TunnelErr::new(
+                    TunnelErrorKind::ProxyLayer,
+                    "CONNECT 连接意外关闭",
+                ));
             }
             head.extend_from_slice(&tmp[..n]);
             if let Some(idx) = find_header_end(&head) {
                 break idx;
             }
             if head.len() > 65_536 {
-                return Err("CONNECT header too large".to_string());
+                return Err(TunnelErr::new(
+                    TunnelErrorKind::ProxyLayer,
+                    "CONNECT header too large",
+                ));
             }
         };
 
@@ -264,7 +307,10 @@ async fn connect_tunnel(
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         if code != 200 {
-            return Err(format!("CONNECT rejected ({})", code));
+            return Err(TunnelErr::new(
+                TunnelErrorKind::ProxyLayer,
+                format!("CONNECT rejected ({})", code),
+            ));
         }
 
         let leftover = head[header_end + 4..].to_vec();
@@ -274,18 +320,22 @@ async fn connect_tunnel(
             return Ok(TunnelStream::Plain(prefixed));
         }
 
-        let server_name = ServerName::try_from(target_host.to_string())
-            .map_err(|_| format!("无效 TLS 主机名: {}", target_host))?;
+        let server_name = ServerName::try_from(target_host.to_string()).map_err(|_| {
+            TunnelErr::new(
+                TunnelErrorKind::Tls,
+                format!("无效 TLS 主机名: {}", target_host),
+            )
+        })?;
         let tls = tls_connector(verify_tls)
             .connect(server_name, prefixed)
             .await
-            .map_err(|e| format!("TLS 握手失败: {}", e))?;
+            .map_err(|e| TunnelErr::new(TunnelErrorKind::Tls, format!("TLS 握手失败: {}", e)))?;
         Ok(TunnelStream::Tls(Box::new(tls)))
     };
 
     tokio::time::timeout(connect_timeout, connect_fut)
         .await
-        .map_err(|_| "CONNECT timeout".to_string())?
+        .map_err(|_| TunnelErr::new(TunnelErrorKind::ProxyLayer, "CONNECT timeout"))?
 }
 
 fn host_header_for(url: &Url) -> String {
@@ -308,15 +358,36 @@ fn path_and_query_for(url: &Url) -> String {
     pq
 }
 
+/// Merge default headers with caller-supplied headers case-insensitively so
+/// caller headers cleanly override defaults without sending duplicates.
+fn merge_headers<'a>(
+    defaults: &[(&'a str, &'a str)],
+    overrides: &[(&'a str, &'a str)],
+) -> Vec<(&'a str, &'a str)> {
+    let mut out: Vec<(&'a str, &'a str)> = Vec::with_capacity(defaults.len() + overrides.len());
+    for &(dk, dv) in defaults {
+        if !overrides.iter().any(|(ok, _)| ok.eq_ignore_ascii_case(dk)) {
+            out.push((dk, dv));
+        }
+    }
+    for &(ok, ov) in overrides {
+        out.push((ok, ov));
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct DownloadResult {
     pub ok: bool,
     pub status: u16,
     pub bytes: u64,
+    /// Bytes from successful streams only, used as the throughput numerator.
+    pub sample_bytes: u64,
     pub ttfb_ms: Option<f64>,
     pub total_ms: f64,
     pub transfer_ms: f64,
     pub error: Option<String>,
+    pub error_kind: TunnelErrorKind,
     pub aborted: bool,
 }
 
@@ -326,15 +397,18 @@ impl DownloadResult {
             ok: false,
             status: 0,
             bytes: 0,
+            sample_bytes: 0,
             ttfb_ms: None,
             total_ms: 0.0,
             transfer_ms: 0.0,
             error: None,
+            error_kind: TunnelErrorKind::None,
             aborted: false,
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn timed_download(
     url_str: &str,
     port: u16,
@@ -344,42 +418,90 @@ pub async fn timed_download(
     headers: &[(&str, &str)],
     cancel: &CancellationToken,
 ) -> DownloadResult {
+    timed_download_with_opts(
+        url_str, port, timeout_ms, max_bytes, max_ms, headers, true, cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn timed_download_with_opts(
+    url_str: &str,
+    port: u16,
+    timeout_ms: u64,
+    max_bytes: Option<u64>,
+    max_ms: Option<u64>,
+    headers: &[(&str, &str)],
+    verify_tls: bool,
+    cancel: &CancellationToken,
+) -> DownloadResult {
+    if max_bytes == Some(0) {
+        return DownloadResult::empty();
+    }
+    let started = Instant::now();
+    // Single shared deadline across all redirect hops so total time never balloons to 6 * timeout_ms.
+    let Some(overall_deadline) = started.checked_add(Duration::from_millis(timeout_ms)) else {
+        let mut r = DownloadResult::empty();
+        r.error = Some("下载超时时间超出范围".into());
+        r.error_kind = TunnelErrorKind::Other;
+        return r;
+    };
     let mut current_url = url_str.to_string();
+
     for hop in 0..=5 {
         if cancel.is_cancelled() {
             let mut r = DownloadResult::empty();
             r.aborted = true;
+            r.error_kind = TunnelErrorKind::Aborted;
+            r.total_ms = started.elapsed().as_secs_f64() * 1000.0;
             return r;
         }
-        let started = Instant::now();
+        let Some(remaining) = overall_deadline.checked_duration_since(Instant::now()) else {
+            let mut r = DownloadResult::empty();
+            r.error = Some("timeout".to_string());
+            r.error_kind = TunnelErrorKind::Timeout;
+            r.total_ms = started.elapsed().as_secs_f64() * 1000.0;
+            return r;
+        };
+
+        // This counter outlives the per-hop future, including on timeout/cancellation.
+        let mut received = 0;
         let fut = timed_download_once(
             &current_url,
             port,
-            timeout_ms,
+            remaining,
             max_bytes,
             max_ms,
             headers,
+            verify_tls,
             cancel,
             started,
+            &mut received,
         );
+
         let outcome = tokio::select! {
-            _ = cancel.cancelled() => {
-                let mut r = DownloadResult::empty();
-                r.aborted = true;
-                r.total_ms = started.elapsed().as_secs_f64() * 1000.0;
-                return r;
-            }
-            res = tokio::time::timeout(Duration::from_millis(timeout_ms), fut) => {
-                match res {
-                    Ok(v) => v,
-                    Err(_) => {
-                        let mut r = DownloadResult::empty();
-                        r.error = Some("timeout".to_string());
-                        r.total_ms = started.elapsed().as_secs_f64() * 1000.0;
-                        return r;
-                    }
+            _ = cancel.cancelled() => None,
+            res = tokio::time::timeout(remaining, fut) => res.ok(),
+        };
+        let Some(outcome) = outcome else {
+            let mut r = DownloadResult::empty();
+            r.bytes = received;
+            r.aborted = cancel.is_cancelled();
+            r.error_kind = if r.aborted {
+                TunnelErrorKind::Aborted
+            } else {
+                TunnelErrorKind::Timeout
+            };
+            r.error = Some(
+                if r.aborted {
+                    "已取消"
+                } else {
+                    "下载超时"
                 }
-            }
+                .into(),
+            );
+            r.total_ms = started.elapsed().as_secs_f64() * 1000.0;
+            return r;
         };
 
         match outcome {
@@ -388,6 +510,8 @@ pub async fn timed_download(
                 if hop == 5 {
                     let mut r = DownloadResult::empty();
                     r.error = Some("too many redirects".to_string());
+                    r.error_kind = TunnelErrorKind::Http;
+                    r.total_ms = started.elapsed().as_secs_f64() * 1000.0;
                     return r;
                 }
                 current_url = next;
@@ -395,6 +519,86 @@ pub async fn timed_download(
         }
     }
     DownloadResult::empty()
+}
+
+/// Run `streams` concurrent HTTP download streams against the same node port
+/// to saturate high-latency long-fat-network (LFN) pipes cleanly.
+#[allow(clippy::too_many_arguments)]
+pub async fn timed_download_multi(
+    url_str: &str,
+    port: u16,
+    streams: usize,
+    timeout_ms: u64,
+    max_bytes_total: Option<u64>,
+    max_ms: Option<u64>,
+    verify_tls: bool,
+    cancel: &CancellationToken,
+) -> DownloadResult {
+    if max_bytes_total == Some(0) {
+        return DownloadResult::empty();
+    }
+    let started = Instant::now();
+    let mut futs = FuturesUnordered::new();
+    for limit in stream_limits(streams, max_bytes_total) {
+        futs.push(timed_download_with_opts(
+            url_str,
+            port,
+            timeout_ms,
+            limit,
+            max_ms,
+            &[],
+            verify_tls,
+            cancel,
+        ));
+    }
+
+    let mut agg = DownloadResult::empty();
+    let mut last_byte_ms: f64 = 0.0;
+    while let Some(res) = futs.next().await {
+        agg.aborted |= res.aborted;
+        // Include partial reads in the quota even if the stream later failed.
+        agg.bytes = agg.bytes.saturating_add(res.bytes);
+        if res.ok && res.bytes > 0 {
+            agg.ok = true;
+            agg.status = res.status;
+            agg.sample_bytes += res.bytes;
+            // Stream starts can be staggered. Account from the first response to
+            // the last successful byte, not just the longest single stream.
+            let finished = started.elapsed().as_secs_f64() * 1000.0;
+            let first = (finished - res.transfer_ms).max(0.0);
+            agg.ttfb_ms = Some(agg.ttfb_ms.map_or(first, |v| v.min(first)));
+            last_byte_ms = last_byte_ms.max(finished);
+        } else if !agg.ok && agg.error.is_none() {
+            agg.error = res.error;
+            agg.error_kind = res.error_kind;
+            agg.status = res.status;
+        }
+    }
+
+    agg.total_ms = if agg.ok {
+        last_byte_ms
+    } else {
+        started.elapsed().as_secs_f64() * 1000.0
+    };
+    agg.transfer_ms = (last_byte_ms - agg.ttfb_ms.unwrap_or(0.0)).max(0.0);
+    agg.ok &= !agg.aborted;
+    if agg.ok {
+        agg.error = None;
+        agg.error_kind = TunnelErrorKind::None;
+    }
+    agg
+}
+
+/// Split one reservation exactly, reducing the connection count for tiny budgets.
+fn stream_limits(streams: usize, bytes: Option<u64>) -> Vec<Option<u64>> {
+    let mut n = streams.clamp(1, 6) as u64;
+    let Some(bytes) = bytes else {
+        return vec![None; n as usize];
+    };
+    n = n.min((bytes / (1024 * 1024)).max(1));
+    (0..n)
+        .map(|i| Some(bytes / n + u64::from(i < bytes % n)))
+        .collect()
 }
 
 enum DownloadStep {
@@ -406,38 +610,45 @@ enum DownloadStep {
 async fn timed_download_once(
     url_str: &str,
     port: u16,
-    timeout_ms: u64,
+    remaining_budget: Duration,
     max_bytes: Option<u64>,
     max_ms: Option<u64>,
     headers: &[(&str, &str)],
+    verify_tls: bool,
     cancel: &CancellationToken,
     started: Instant,
+    received: &mut u64,
 ) -> DownloadStep {
     let mut result = DownloadResult::empty();
     let Ok(url) = Url::parse(url_str) else {
         result.error = Some("bad url".to_string());
+        result.error_kind = TunnelErrorKind::Other;
         return DownloadStep::Done(result);
     };
     let is_https = url.scheme().eq_ignore_ascii_case("https");
     let Some(host) = url.host_str() else {
         result.error = Some("missing host".to_string());
+        result.error_kind = TunnelErrorKind::Other;
         return DownloadStep::Done(result);
     };
-    let target_port = url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 });
+    let target_port = url
+        .port_or_known_default()
+        .unwrap_or(if is_https { 443 } else { 80 });
 
     let stream = match connect_tunnel(
         port,
         host,
         target_port,
         is_https,
-        false,
-        Duration::from_millis(timeout_ms.min(10_000)),
+        verify_tls,
+        remaining_budget.min(Duration::from_secs(10)),
     )
     .await
     {
         Ok(s) => s,
         Err(e) => {
-            result.error = Some(e);
+            result.error = Some(e.message);
+            result.error_kind = e.kind;
             result.total_ms = started.elapsed().as_secs_f64() * 1000.0;
             return DownloadStep::Done(result);
         }
@@ -451,31 +662,45 @@ async fn timed_download_once(
         Ok(v) => v,
         Err(e) => {
             result.error = Some(format!("HTTP handshake: {}", e));
+            result.error_kind = TunnelErrorKind::Http;
             result.total_ms = started.elapsed().as_secs_f64() * 1000.0;
             return DownloadStep::Done(result);
         }
     };
 
-    let conn_task = tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    let conn_task = AbortOnDropHandle::new(tokio::spawn(conn));
 
     let pq = path_and_query_for(&url);
     let Ok(uri) = pq.parse::<Uri>() else {
         conn_task.abort();
         result.error = Some("bad uri".to_string());
+        result.error_kind = TunnelErrorKind::Other;
         return DownloadStep::Done(result);
     };
 
-    let mut req_builder = Request::builder()
-        .method(Method::GET)
-        .uri(uri)
-        .header("Host", host_header_for(&url))
-        .header("User-Agent", DEFAULT_UA)
-        .header("Connection", "close");
+    let host_hdr = host_header_for(&url);
+    let defaults = [
+        ("Host", host_hdr.as_str()),
+        ("User-Agent", DEFAULT_UA),
+        ("Connection", "close"),
+    ];
+    let merged = merge_headers(&defaults, headers);
 
-    for (k, v) in headers {
-        req_builder = req_builder.header(*k, *v);
+    let mut req_builder = Request::builder().method(Method::GET).uri(uri);
+    for (k, v) in merged {
+        req_builder = req_builder.header(k, v);
+    }
+
+    // Ask compliant servers to stop at the allocation. A server may ignore
+    // Range, so enforce the allowance locally as well.
+    if let Some(limit) = max_bytes {
+        if limit > 0
+            && !headers
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("range"))
+        {
+            req_builder = req_builder.header("Range", format!("bytes=0-{}", limit - 1));
+        }
     }
 
     let req = match req_builder.body(Empty::<Bytes>::new()) {
@@ -483,6 +708,7 @@ async fn timed_download_once(
         Err(e) => {
             conn_task.abort();
             result.error = Some(e.to_string());
+            result.error_kind = TunnelErrorKind::Other;
             return DownloadStep::Done(result);
         }
     };
@@ -492,6 +718,7 @@ async fn timed_download_once(
         Err(e) => {
             conn_task.abort();
             result.error = Some(e.to_string());
+            result.error_kind = TunnelErrorKind::Http;
             result.total_ms = started.elapsed().as_secs_f64() * 1000.0;
             return DownloadStep::Done(result);
         }
@@ -508,61 +735,66 @@ async fn timed_download_once(
     }
 
     result.status = status;
-    // TTFB recorded as soon as headers arrive (handles 204 bodyless responses accurately).
     let header_ms = started.elapsed().as_secs_f64() * 1000.0;
     result.ttfb_ms = Some(header_ms);
     let first_byte_at = Instant::now();
 
-    if status >= 400 {
+    if !(200..300).contains(&status) {
         conn_task.abort();
         result.error = Some(format!("HTTP {}", status));
+        result.error_kind = TunnelErrorKind::Http;
         result.total_ms = started.elapsed().as_secs_f64() * 1000.0;
         return DownloadStep::Done(result);
     }
 
     let mut body = resp.into_body();
-    let max_dur = max_ms.map(Duration::from_millis);
-
-    while let Some(frame_res) = body.frame().await {
-        if cancel.is_cancelled() {
-            result.aborted = true;
-            break;
-        }
-        match frame_res {
-            Ok(frame) => {
-                if let Some(chunk) = frame.data_ref() {
-                    result.bytes += chunk.len() as u64;
-                    result.transfer_ms = first_byte_at.elapsed().as_secs_f64() * 1000.0;
-
-                    if let Some(limit_b) = max_bytes {
-                        if result.bytes >= limit_b {
-                            result.ok = true;
-                            break;
-                        }
-                    }
-                    if let Some(limit_d) = max_dur {
-                        if first_byte_at.elapsed() >= limit_d {
-                            result.ok = true;
-                            break;
-                        }
-                    }
-                }
+    let elapsed_limit = Duration::from_millis(max_ms.unwrap_or(u64::MAX)).min(remaining_budget);
+    let window = tokio::time::sleep(elapsed_limit);
+    tokio::pin!(window);
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                result.aborted = true;
+                result.error_kind = TunnelErrorKind::Aborted;
+                break;
             }
-            Err(e) => {
+            _ = &mut window, if max_ms.is_some() => {
                 if result.bytes == 0 {
-                    result.error = Some(e.to_string());
-                } else {
-                    result.ok = true;
+                    result.error = Some("下载窗口内未收到数据".into());
+                    result.error_kind = TunnelErrorKind::Timeout;
                 }
                 break;
             }
+            frame = body.frame() => frame,
+        };
+        match next {
+            Some(Ok(frame)) => {
+                if let Some(chunk) = frame.data_ref() {
+                    // This is the accepted HTTP payload, not a wire-level meter.
+                    let remaining = max_bytes.unwrap_or(u64::MAX) - result.bytes;
+                    result.bytes += remaining.min(chunk.len() as u64);
+                    *received = result.bytes;
+                    if Some(result.bytes) == max_bytes {
+                        break;
+                    }
+                }
+            }
+            Some(Err(e)) => {
+                result.error = Some(e.to_string());
+                result.error_kind = TunnelErrorKind::Http;
+                break;
+            }
+            None => break,
         }
     }
 
     conn_task.abort();
     result.total_ms = started.elapsed().as_secs_f64() * 1000.0;
-    if !result.aborted && result.error.is_none() && status > 0 && status < 400 {
-        result.ok = true;
+    result.transfer_ms = first_byte_at.elapsed().as_secs_f64() * 1000.0;
+    result.ok = !result.aborted && result.error.is_none();
+    if result.ok {
+        result.sample_bytes = result.bytes;
     }
     DownloadStep::Done(result)
 }
@@ -574,8 +806,6 @@ pub struct LatencyProbeResult {
     pub rounds: usize,
 }
 
-/// Latency probe: 1 discarded warmup request + `rounds` measured requests with
-/// 1 automatic retry per round to avoid misreporting transient blips as packet loss.
 #[allow(dead_code)]
 pub async fn probe_latency(
     port: u16,
@@ -584,10 +814,12 @@ pub async fn probe_latency(
     timeout_ms: u64,
     cancel: &CancellationToken,
 ) -> LatencyProbeResult {
-    probe_latency_opts(port, url, rounds, timeout_ms, true, true, cancel).await
+    probe_latency_opts(port, url, rounds, timeout_ms, true, true, true, cancel).await
 }
 
 /// Configurable latency probe with optional warmup, retry, and fast-fail on dead nodes.
+/// Warmup failures are strictly discarded and never count toward `consecutive_failures`.
+#[allow(clippy::too_many_arguments)]
 pub async fn probe_latency_opts(
     port: u16,
     url: &str,
@@ -595,6 +827,7 @@ pub async fn probe_latency_opts(
     timeout_ms: u64,
     warmup: bool,
     retry_on_fail: bool,
+    verify_tls: bool,
     cancel: &CancellationToken,
 ) -> LatencyProbeResult {
     let gap = Duration::from_millis(if retry_on_fail { 50 } else { 20 });
@@ -605,18 +838,19 @@ pub async fn probe_latency_opts(
 
     let range_hdr = [("Range", "bytes=0-1023")];
     let is_good = |res: &DownloadResult| {
-        !res.aborted && res.ttfb_ms.is_some() && res.status > 0 && res.status < 400
+        !res.aborted && res.ttfb_ms.is_some() && (200..300).contains(&res.status)
     };
 
-    // Optional warmup (discarded)
+    // Optional warmup (completely discarded — does not affect consecutive_failures)
     if warmup && !cancel.is_cancelled() {
-        let w = timed_download(
+        let w = timed_download_with_opts(
             url,
             port,
             timeout_ms.min(3000),
             Some(2048),
             Some(timeout_ms.min(3000)),
             &range_hdr,
+            verify_tls,
             cancel,
         )
         .await;
@@ -626,9 +860,6 @@ pub async fn probe_latency_opts(
                 failures: 0,
                 rounds: 0,
             };
-        }
-        if !is_good(&w) {
-            consecutive_failures += 1;
         }
         tokio::select! {
             _ = cancel.cancelled() => return LatencyProbeResult { samples, failures: 0, rounds: 0 },
@@ -641,13 +872,14 @@ pub async fn probe_latency_opts(
             break;
         }
         executed_rounds += 1;
-        let mut r = timed_download(
+        let mut r = timed_download_with_opts(
             url,
             port,
             timeout_ms,
             Some(2048),
             Some(timeout_ms),
             &range_hdr,
+            verify_tls,
             cancel,
         )
         .await;
@@ -657,13 +889,14 @@ pub async fn probe_latency_opts(
                 _ = cancel.cancelled() => break,
                 _ = tokio::time::sleep(gap * 2) => {}
             }
-            let retry = timed_download(
+            let retry = timed_download_with_opts(
                 url,
                 port,
                 timeout_ms.min(3000),
                 Some(2048),
                 Some(timeout_ms.min(3000)),
                 &range_hdr,
+                verify_tls,
                 cancel,
             )
             .await;
@@ -676,7 +909,7 @@ pub async fn probe_latency_opts(
             break;
         }
         if let Some(ttfb) = r.ttfb_ms {
-            if r.status > 0 && r.status < 400 {
+            if (200..300).contains(&r.status) {
                 samples.push(ttfb.round().max(1.0));
                 consecutive_failures = 0;
             } else {
@@ -701,7 +934,11 @@ pub async fn probe_latency_opts(
         }
     }
 
-    let final_rounds = executed_rounds.max(if samples.is_empty() && failures > 0 { 1 } else { 0 });
+    let final_rounds = executed_rounds.max(if samples.is_empty() && failures > 0 {
+        1
+    } else {
+        0
+    });
     LatencyProbeResult {
         samples,
         failures,
@@ -715,10 +952,13 @@ pub struct UploadResult {
     pub status: u16,
     pub bytes: u64,
     pub total_ms: f64,
+    pub transfer_ms: f64,
     pub error: Option<String>,
+    pub error_kind: TunnelErrorKind,
     pub aborted: bool,
 }
 
+#[allow(dead_code)]
 pub async fn timed_upload(
     url_str: &str,
     port: u16,
@@ -726,20 +966,48 @@ pub async fn timed_upload(
     timeout_ms: u64,
     cancel: &CancellationToken,
 ) -> UploadResult {
+    timed_upload_with_opts(url_str, port, total_bytes, None, timeout_ms, true, cancel).await
+}
+
+/// Count request body bytes handed to HTTP. A successful server response is
+/// required for a speed sample; an interrupted transfer still costs budget.
+#[allow(clippy::too_many_arguments)]
+pub async fn timed_upload_with_opts(
+    url_str: &str,
+    port: u16,
+    total_bytes: u64,
+    max_ms: Option<u64>,
+    timeout_ms: u64,
+    verify_tls: bool,
+    cancel: &CancellationToken,
+) -> UploadResult {
     let started = Instant::now();
+    let sent_counter = Arc::new(AtomicU64::new(0));
+    let transfer_start_slot: Arc<OnceLock<Instant>> = Arc::new(OnceLock::new());
+
     let mut result = UploadResult {
         ok: false,
         status: 0,
         bytes: 0,
         total_ms: 0.0,
+        transfer_ms: 0.0,
         error: None,
+        error_kind: TunnelErrorKind::None,
         aborted: false,
     };
 
-    let fut = async {
-        let url = Url::parse(url_str).map_err(|_| "bad url".to_string())?;
+    let sent_bg = Arc::clone(&sent_counter);
+    let tstart_bg = Arc::clone(&transfer_start_slot);
+    let max_dur = max_ms.map(Duration::from_millis);
+    let cancel_stream = cancel.clone();
+
+    let fut = async move {
+        let url =
+            Url::parse(url_str).map_err(|_| TunnelErr::new(TunnelErrorKind::Other, "bad url"))?;
         let is_https = url.scheme().eq_ignore_ascii_case("https");
-        let host = url.host_str().ok_or_else(|| "missing host".to_string())?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| TunnelErr::new(TunnelErrorKind::Other, "missing host"))?;
         let target_port = url
             .port_or_known_default()
             .unwrap_or(if is_https { 443 } else { 80 });
@@ -749,7 +1017,7 @@ pub async fn timed_upload(
             host,
             target_port,
             is_https,
-            false,
+            verify_tls,
             Duration::from_millis(timeout_ms.min(10_000)),
         )
         .await?;
@@ -758,61 +1026,109 @@ pub async fn timed_upload(
             .max_buf_size(MAX_HEADER_BUF)
             .handshake(TokioIo::new(stream))
             .await
-            .map_err(|e| format!("HTTP handshake: {}", e))?;
+            .map_err(|e| TunnelErr::new(TunnelErrorKind::Http, format!("HTTP handshake: {}", e)))?;
 
-        let conn_task = tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        let conn_task = AbortOnDropHandle::new(tokio::spawn(conn));
 
         let chunk_size = 64 * 1024usize;
         let chunk = Bytes::from(vec![b'a'; chunk_size]);
-        let body_stream = stream::unfold((total_bytes, chunk), |(rem, buf)| async move {
-            if rem == 0 {
-                return None;
-            }
-            let n = (rem as usize).min(buf.len());
-            let slice = buf.slice(0..n);
-            Some((Ok::<Frame<Bytes>, std::io::Error>(Frame::data(slice)), (rem - n as u64, buf)))
-        });
+        let upload_started = Instant::now();
+        let _ = tstart_bg.set(upload_started);
+
+        // Use chunked transfer encoding (no fixed Content-Length) when `max_ms` is set
+        // so early-stopping cleanly terminates the HTTP/1.1 request body and lets the server respond.
+        let body_stream = stream::unfold(
+            (
+                total_bytes,
+                chunk,
+                sent_bg,
+                max_dur,
+                upload_started,
+                cancel_stream,
+            ),
+            |(rem, buf, counter, limit_d, t0, c)| async move {
+                if rem == 0 || c.is_cancelled() {
+                    return None;
+                }
+                if let Some(d) = limit_d {
+                    if t0.elapsed() >= d {
+                        return None;
+                    }
+                }
+                let n = rem.min(buf.len() as u64) as usize;
+                let slice = buf.slice(0..n);
+                counter.fetch_add(n as u64, Ordering::Relaxed);
+                Some((
+                    Ok::<Frame<Bytes>, std::io::Error>(Frame::data(slice)),
+                    (rem - n as u64, buf, counter, limit_d, t0, c),
+                ))
+            },
+        );
 
         let pq = path_and_query_for(&url);
-        let uri: Uri = pq.parse().map_err(|_| "bad uri".to_string())?;
-        let req = Request::builder()
+        let uri: Uri = pq
+            .parse()
+            .map_err(|_| TunnelErr::new(TunnelErrorKind::Other, "bad uri"))?;
+
+        let mut req_builder = Request::builder()
             .method(Method::POST)
             .uri(uri)
             .header("Host", host_header_for(&url))
             .header("User-Agent", DEFAULT_UA)
             .header("Content-Type", "application/octet-stream")
-            .header("Content-Length", total_bytes.to_string())
-            .header("Connection", "close")
-            .body(StreamBody::new(body_stream))
-            .map_err(|e| e.to_string())?;
+            .header("Connection", "close");
+        if max_dur.is_none() {
+            req_builder = req_builder.header("Content-Length", total_bytes.to_string());
+        }
 
-        let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
+        let req = req_builder
+            .body(StreamBody::new(body_stream))
+            .map_err(|e| TunnelErr::new(TunnelErrorKind::Other, e.to_string()))?;
+
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| TunnelErr::new(TunnelErrorKind::Http, e.to_string()))?;
         let status = resp.status().as_u16();
-        let _ = resp.into_body().collect().await;
+        drop(resp);
         conn_task.abort();
-        Ok::<u16, String>(status)
+        Ok::<u16, TunnelErr>(status)
     };
 
     tokio::select! {
         _ = cancel.cancelled() => {
             result.aborted = true;
+            result.error_kind = TunnelErrorKind::Aborted;
         }
         res = tokio::time::timeout(Duration::from_millis(timeout_ms), fut) => {
             match res {
                 Ok(Ok(status)) => {
                     result.status = status;
-                    result.bytes = total_bytes;
-                    result.ok = status > 0 && status < 400;
+                    result.ok = (200..300).contains(&status);
+                    if !result.ok {
+                        result.error = Some(format!("HTTP {}", status));
+                        result.error_kind = TunnelErrorKind::Http;
+                    }
                 }
-                Ok(Err(e)) => result.error = Some(e),
-                Err(_) => result.error = Some("timeout".to_string()),
+                Ok(Err(e)) => {
+                    result.error = Some(e.message);
+                    result.error_kind = e.kind;
+                }
+                Err(_) => {
+                    result.error = Some("上传超时".to_string());
+                    result.error_kind = TunnelErrorKind::Timeout;
+                }
             }
         }
     }
 
+    result.bytes = sent_counter.load(Ordering::Relaxed);
+    result.ok &= result.bytes > 0;
     result.total_ms = started.elapsed().as_secs_f64() * 1000.0;
+    result.transfer_ms = transfer_start_slot
+        .get()
+        .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+        .unwrap_or(result.total_ms);
     result
 }
 
@@ -821,21 +1137,59 @@ pub struct FetchTextResult {
     pub ok: bool,
     pub status: u16,
     pub body: String,
-    pub headers: HashMap<String, String>,
+    pub headers: HashMap<String, Vec<String>>,
     pub final_url: String,
     pub error: Option<String>,
+    pub error_kind: TunnelErrorKind,
     pub elapsed_ms: f64,
     pub truncated: bool,
 }
 
-/// Fetch a bounded text response through a per-node listener (used by unlock checks).
-/// Supports large response headers (up to 256KB) and manual redirect following.
+impl FetchTextResult {
+    #[allow(dead_code)]
+    pub fn first_header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .and_then(|v| v.first())
+            .map(String::as_str)
+    }
+}
+
+/// Fetch a bounded text response through a per-node listener (GET, TLS verified by default).
 pub async fn fetch_text(
     url_str: &str,
     port: u16,
     timeout_ms: u64,
     max_bytes: usize,
     extra_headers: &[(&str, &str)],
+    cancel: &CancellationToken,
+) -> FetchTextResult {
+    fetch_request_with_opts(
+        Method::GET,
+        url_str,
+        port,
+        timeout_ms,
+        max_bytes,
+        extra_headers,
+        None,
+        true,
+        cancel,
+    )
+    .await
+}
+
+/// General HTTP/1.1 request helper (GET/POST/HEAD) through a per-node listener with
+/// case-insensitive header deduplication, multi-value response headers, and TLS verification.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_request_with_opts(
+    method: Method,
+    url_str: &str,
+    port: u16,
+    timeout_ms: u64,
+    max_bytes: usize,
+    extra_headers: &[(&str, &str)],
+    body_bytes: Option<Vec<u8>>,
+    verify_tls: bool,
     cancel: &CancellationToken,
 ) -> FetchTextResult {
     let started = Instant::now();
@@ -846,31 +1200,39 @@ pub async fn fetch_text(
         headers: HashMap::new(),
         final_url: url_str.to_string(),
         error: None,
+        error_kind: TunnelErrorKind::None,
         elapsed_ms: 0.0,
         truncated: false,
     };
 
     if cancel.is_cancelled() {
         result.error = Some("aborted".to_string());
+        result.error_kind = TunnelErrorKind::Aborted;
         return result;
     }
 
     let fut = async {
         let mut current = url_str.to_string();
+        let mut cur_method = method;
+        let mut cur_body = body_bytes;
+
         for hop in 0..=5 {
-            let url = Url::parse(&current).map_err(|_| "bad url".to_string())?;
+            let url = Url::parse(&current)
+                .map_err(|_| TunnelErr::new(TunnelErrorKind::Other, "bad url"))?;
             let is_https = url.scheme().eq_ignore_ascii_case("https");
-            let host = url.host_str().ok_or_else(|| "missing host".to_string())?;
-            let target_port = url
-                .port_or_known_default()
-                .unwrap_or(if is_https { 443 } else { 80 });
+            let host = url
+                .host_str()
+                .ok_or_else(|| TunnelErr::new(TunnelErrorKind::Other, "missing host"))?;
+            let target_port =
+                url.port_or_known_default()
+                    .unwrap_or(if is_https { 443 } else { 80 });
 
             let stream = connect_tunnel(
                 port,
                 host,
                 target_port,
                 is_https,
-                false,
+                verify_tls,
                 Duration::from_millis(timeout_ms.min(10_000)),
             )
             .await?;
@@ -879,35 +1241,50 @@ pub async fn fetch_text(
                 .max_buf_size(MAX_HEADER_BUF)
                 .handshake(TokioIo::new(stream))
                 .await
-                .map_err(|e| format!("HTTP handshake: {}", e))?;
+                .map_err(|e| {
+                    TunnelErr::new(TunnelErrorKind::Http, format!("HTTP handshake: {}", e))
+                })?;
 
-            let conn_task = tokio::spawn(async move {
-                let _ = conn.await;
-            });
+            let conn_task = AbortOnDropHandle::new(tokio::spawn(conn));
 
             let pq = path_and_query_for(&url);
-            let uri: Uri = pq.parse().map_err(|_| "bad uri".to_string())?;
-            let mut req_builder = Request::builder()
-                .method(Method::GET)
-                .uri(uri)
-                .header("Host", host_header_for(&url))
-                .header(
-                    "User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) clash-nodepilot/2.0",
-                )
-                .header("Accept-Language", "en-US,en;q=0.9")
-                .header("Accept-Encoding", "identity")
-                .header("Connection", "close");
+            let uri: Uri = pq
+                .parse()
+                .map_err(|_| TunnelErr::new(TunnelErrorKind::Other, "bad uri"))?;
 
-            for (k, v) in extra_headers {
-                req_builder = req_builder.header(*k, *v);
+            let host_hdr = host_header_for(&url);
+            let defaults = [
+                ("Host", host_hdr.as_str()),
+                (
+                    "User-Agent",
+                    concat!(
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) clash-nodepilot/",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                ),
+                ("Accept-Language", "en-US,en;q=0.9"),
+                ("Accept-Encoding", "identity"),
+                ("Connection", "close"),
+            ];
+            let merged = merge_headers(&defaults, extra_headers);
+
+            let mut req_builder = Request::builder().method(cur_method.clone()).uri(uri);
+            for (k, v) in merged {
+                req_builder = req_builder.header(k, v);
+            }
+            let payload = cur_body.clone().unwrap_or_default();
+            if !payload.is_empty() {
+                req_builder = req_builder.header("Content-Length", payload.len().to_string());
             }
 
             let req = req_builder
-                .body(Empty::<Bytes>::new())
-                .map_err(|e| e.to_string())?;
+                .body(Full::new(Bytes::from(payload)))
+                .map_err(|e| TunnelErr::new(TunnelErrorKind::Other, e.to_string()))?;
 
-            let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
+            let resp = sender
+                .send_request(req)
+                .await
+                .map_err(|e| TunnelErr::new(TunnelErrorKind::Http, e.to_string()))?;
             let status = resp.status().as_u16();
 
             if matches!(status, 301 | 302 | 303 | 307 | 308) && hop < 5 {
@@ -915,15 +1292,21 @@ pub async fn fetch_text(
                     if let Ok(next) = url.join(loc) {
                         conn_task.abort();
                         current = next.to_string();
+                        if matches!(status, 301..=303) {
+                            cur_method = Method::GET;
+                            cur_body = None;
+                        }
                         continue;
                     }
                 }
             }
 
-            let mut hdrs = HashMap::new();
+            let mut hdrs: HashMap<String, Vec<String>> = HashMap::new();
             for (k, v) in resp.headers() {
                 if let Ok(vs) = v.to_str() {
-                    hdrs.insert(k.as_str().to_lowercase(), vs.to_string());
+                    hdrs.entry(k.as_str().to_lowercase())
+                        .or_default()
+                        .push(vs.to_string());
                 }
             }
 
@@ -933,7 +1316,7 @@ pub async fn fetch_text(
             while let Some(frame_res) = body.frame().await {
                 if cancel.is_cancelled() {
                     conn_task.abort();
-                    return Err("aborted".to_string());
+                    return Err(TunnelErr::new(TunnelErrorKind::Aborted, "aborted"));
                 }
                 match frame_res {
                     Ok(frame) => {
@@ -954,7 +1337,7 @@ pub async fn fetch_text(
                     Err(e) => {
                         if buf.is_empty() {
                             conn_task.abort();
-                            return Err(e.to_string());
+                            return Err(TunnelErr::new(TunnelErrorKind::Http, e.to_string()));
                         }
                         break;
                     }
@@ -969,12 +1352,13 @@ pub async fn fetch_text(
                 truncated,
             ));
         }
-        Err("too many redirects".to_string())
+        Err(TunnelErr::new(TunnelErrorKind::Http, "too many redirects"))
     };
 
     tokio::select! {
         _ = cancel.cancelled() => {
             result.error = Some("aborted".to_string());
+            result.error_kind = TunnelErrorKind::Aborted;
         }
         res = tokio::time::timeout(Duration::from_millis(timeout_ms), fut) => {
             match res {
@@ -986,12 +1370,234 @@ pub async fn fetch_text(
                     result.truncated = truncated;
                     result.ok = status > 0 && status < 400;
                 }
-                Ok(Err(e)) => result.error = Some(e),
-                Err(_) => result.error = Some("timeout".to_string()),
+                Ok(Err(e)) => {
+                    result.error = Some(e.message);
+                    result.error_kind = e.kind;
+                }
+                Err(_) => {
+                    result.error = Some("timeout".to_string());
+                    result.error_kind = TunnelErrorKind::Timeout;
+                }
             }
         }
     }
 
     result.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Scripted local CONNECT exchanges. No DNS lookup or external traffic.
+    async fn fixture(
+        responses: Vec<(&'static [u8], usize)>,
+    ) -> (u16, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        async fn headers(stream: &mut BufReader<TcpStream>) -> String {
+            let mut text = String::new();
+            while !text.ends_with("\r\n\r\n") {
+                assert_ne!(stream.read_line(&mut text).await.unwrap(), 0);
+            }
+            text
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let mut requests = String::new();
+            for (response, read_body) in responses {
+                let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                assert!(headers(&mut stream).await.starts_with("CONNECT "));
+                stream
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+                    .await
+                    .unwrap();
+                let request = headers(&mut stream).await;
+                stream.read_exact(&mut vec![0u8; read_body]).await.unwrap();
+                stream.get_mut().write_all(response).await.unwrap();
+                requests.push_str(&request.to_lowercase());
+            }
+            requests
+        });
+        (port, task)
+    }
+
+    #[tokio::test]
+    async fn range_limit_survives_a_server_ignoring_range() {
+        let (port, task) = fixture(vec![(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef",
+            0,
+        )])
+        .await;
+        let result = timed_download_multi(
+            "http://local.invalid/",
+            port,
+            6,
+            2500,
+            Some(3),
+            None,
+            true,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(result.ok);
+        assert_eq!(result.sample_bytes, 3);
+        assert_eq!(result.bytes, 3);
+        assert!(task.await.unwrap().contains("range: bytes=0-2"));
+    }
+
+    #[tokio::test]
+    async fn interrupted_response_costs_bytes_but_is_not_a_speed_sample() {
+        let (port, task) = fixture(vec![(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\nabc",
+            0,
+        )])
+        .await;
+        let result = timed_download_multi(
+            "http://local.invalid/",
+            port,
+            1,
+            2500,
+            Some(50),
+            None,
+            true,
+            &CancellationToken::new(),
+        )
+        .await;
+        task.await.unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.sample_bytes, 0);
+        assert_eq!(result.bytes, 3);
+    }
+
+    #[tokio::test]
+    async fn rejected_upload_reports_consumed_body() {
+        let (port, task) = fixture(vec![(
+            b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n",
+            1517,
+        )])
+        .await;
+        let result = timed_upload(
+            "http://local.invalid/",
+            port,
+            1517,
+            2500,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(task.await.unwrap().contains("content-length: 1517"));
+        assert!(!result.ok);
+        assert_eq!(result.status, 503);
+        assert_eq!(result.bytes, 1517);
+    }
+
+    async fn run_one(port: u16) -> crate::core::engine::TestSnapshot {
+        use crate::core::engine::{SpeedTestConfig, SpeedTestEngine};
+        use crate::core::subscription::ProxyEntry;
+        let node = ProxyEntry {
+            name: "sample".into(),
+            proxy_type: "http".into(),
+            server: "127.0.0.1".into(),
+            port,
+            origin: "fixture".into(),
+            raw: Default::default(),
+        };
+        let config = SpeedTestConfig {
+            latency_rounds: 1,
+            latency_warmup: false,
+            latency_retry: false,
+            latency_url: "http://latency.invalid/".into(),
+            download_url: "http://download.invalid/".into(),
+            upload_url: "http://upload.invalid/".into(),
+            upload_enabled: true,
+            upload_bytes: 1024,
+            download_fallback: false,
+            download_max_bytes: 64,
+            total_traffic_cap_bytes: 7,
+            ..Default::default()
+        };
+        SpeedTestEngine::new()
+            .run(
+                vec![node],
+                HashMap::from([("sample".into(), port)]),
+                config,
+                CancellationToken::new(),
+                |_| {},
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn latency_success_and_truncated_download_do_not_export() {
+        use crate::core::engine::{apply_filters, ExportFilters};
+        let (port, task) = fixture(vec![
+            (b"HTTP/1.1 204 No Content\r\n\r\n", 0),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc", 0),
+        ])
+        .await;
+        let snap = run_one(port).await;
+        assert!(task.await.unwrap().contains("range: bytes=0-6"));
+        assert_eq!(snap.total_bytes_used, 3);
+        assert!(!snap.traffic_capped);
+        assert_eq!(snap.usable, 0);
+        assert!(snap.results[0].latency.is_some());
+        assert!(snap.results[0].is_failed());
+        assert!(snap.results[0].download_bps.is_none());
+        assert!(apply_filters(&snap.results, &ExportFilters::default()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_receives_only_unspent_download_budget() {
+        let (port, task) = fixture(vec![
+            (b"HTTP/1.1 204 No Content\r\n\r\n", 0),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody", 0),
+            // Chunked framing wraps the three remaining payload bytes.
+            (b"HTTP/1.1 204 No Content\r\n\r\n", 13),
+        ])
+        .await;
+        let snap = run_one(port).await;
+        assert!(task.await.unwrap().contains("transfer-encoding: chunked"));
+        assert_eq!(snap.total_bytes_used, 7);
+        assert!(snap.traffic_capped);
+        assert_eq!(snap.usable, 1);
+        assert_eq!(snap.results[0].download_bytes, 4);
+        assert_eq!(snap.results[0].upload_bytes, 3);
+        assert!(snap.results[0].upload_bps.is_some());
+    }
+
+    #[test]
+    fn stream_allocation_is_exact() {
+        for bytes in [1, 9, 1024, 1_048_576, 7_000_001, u64::MAX] {
+            for requested in 1..=7 {
+                let limits = stream_limits(requested, Some(bytes));
+                assert!(limits.len() <= requested.min(6));
+                assert_eq!(limits.into_iter().flatten().sum::<u64>(), bytes);
+            }
+        }
+        assert_eq!(stream_limits(6, Some(3)), vec![Some(3)]);
+        assert_eq!(stream_limits(3, None), vec![None; 3]);
+    }
+
+    #[test]
+    fn test_merge_headers_deduplicates_case_insensitively() {
+        let defaults = [
+            ("User-Agent", "default-ua"),
+            ("Accept-Language", "en-US"),
+            ("Connection", "close"),
+        ];
+        let overrides = [("user-agent", "Chrome/130"), ("X-Custom", "1")];
+        let merged = merge_headers(&defaults, &overrides);
+        assert_eq!(
+            merged
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .count(),
+            1
+        );
+        assert!(merged.contains(&("user-agent", "Chrome/130")));
+        assert!(merged.contains(&("Connection", "close")));
+        assert!(merged.contains(&("X-Custom", "1")));
+    }
 }
