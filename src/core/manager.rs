@@ -1,6 +1,9 @@
 // Manage a mihomo core process: generate config with random API secret,
 // launch with OS process-tree supervision, expose per-node mixed listeners,
 // and validate exported configs.
+mod native_probe;
+pub use native_probe::NativeProbe;
+
 use crate::core::subscription::ProxyEntry;
 use crate::platform::{
     apply_no_window, configure_child_process, normalize_path_for_core, ProcessGuard,
@@ -237,7 +240,11 @@ impl CoreManager {
                 Value::String(proxy.name.clone()),
             );
             listeners.push(Value::Mapping(listener));
-            clean_proxies.push(Value::Mapping(proxy.raw.clone()));
+            // The native API and the per-node listener must address the same
+            // normalized name, including any duplicate suffix assigned at load.
+            let mut raw = proxy.raw.clone();
+            raw.insert("name".into(), Value::String(proxy.name.clone()));
+            clean_proxies.push(Value::Mapping(raw));
         }
 
         let config = build_runtime_config(

@@ -32,17 +32,21 @@ pub(super) struct Stats {
     pub(super) counts: [usize; 6],
     pub(super) ip_count: usize,
     pub(super) peak: f64,
+    pub(super) live: Option<usize>,
     pub(super) mean: f64,
 }
 impl Stats {
     pub(super) fn new(rows: &[NodeResult]) -> Self {
         let mut stats = Self::default();
         stats.counts[0] = rows.len();
-        for row in rows {
-            stats.ip_count += usize::from(row.ip_info.is_some());
+        for (i, row) in rows.iter().enumerate() {
+            if stats.live.is_none() && dashboard::live_speed(row).is_some() {
+                stats.live = Some(i);
+            }
             let tab = Tab::category(row);
             stats.counts[tab as usize] += 1;
             if tab == Tab::Good {
+                stats.ip_count += usize::from(row.ip_info.is_some());
                 let speed = row.download_bps.unwrap_or_default();
                 stats.mean += speed;
                 stats.peak = stats.peak.max(speed);
@@ -59,6 +63,7 @@ pub(super) enum Sort {
     Download,
     Upload,
     Latency,
+    Native,
     Jitter,
     Loss,
 }
@@ -89,8 +94,11 @@ pub(super) struct View {
     pub(super) compiled: Result<CompiledFilters, String>,
     pub(super) visible: Vec<usize>,
     pub(super) eligible: Vec<bool>,
+    pub(super) has_eligible: bool,
     pub(super) filtered: Vec<usize>,
     pub(super) hidden: usize,
+    pub(super) redundant: HashSet<usize>,
+    fastest_per_ip: bool,
     pub(super) dirty: bool,
     include_skipped: bool,
 }
@@ -106,8 +114,11 @@ impl View {
             compiled: p.compile(),
             visible: vec![],
             eligible: vec![],
+            has_eligible: false,
             filtered: vec![],
             hidden: 0,
+            redundant: HashSet::new(),
+            fastest_per_ip: p.fastest_per_ip,
             dirty: true,
             include_skipped: p.include_skipped,
         }
@@ -115,6 +126,7 @@ impl View {
     pub(super) fn recompile(&mut self, p: &UiPrefs) {
         self.dirty = true;
         self.include_skipped = p.include_skipped;
+        self.fastest_per_ip = p.fastest_per_ip;
         self.compiled = p.compile();
     }
     pub(super) fn exclusion(&self, r: &NodeResult) -> Option<&'static str> {
@@ -131,15 +143,21 @@ impl View {
             Err(_) => Some("导出条件有误"),
         }
     }
-    pub(super) fn select_visible(&mut self) {
+    pub(super) fn select_visible(&mut self, rows: &[NodeResult]) {
         self.selected.extend(self.visible.iter().copied());
         self.only_selected = true;
-        self.sync_selection();
+        self.sync_selection(rows);
     }
-    pub(super) fn clear_selection(&mut self) {
+    pub(super) fn select_exportable(&mut self, rows: &[NodeResult]) {
+        self.clear_selection(rows);
+        self.selected.extend(self.filtered.iter().copied());
+        self.only_selected = true;
+        self.sync_selection(rows);
+    }
+    pub(super) fn clear_selection(&mut self, rows: &[NodeResult]) {
         self.selected.clear();
         self.only_selected = false;
-        self.sync_selection();
+        self.sync_selection(rows);
     }
     pub(super) fn refresh(&mut self, rows: &[NodeResult]) {
         if !std::mem::take(&mut self.dirty) {
@@ -148,6 +166,7 @@ impl View {
         let query = self.query.trim().to_lowercase();
         self.visible.clear();
         self.eligible.clear();
+        self.has_eligible = false;
         self.eligible.resize(rows.len(), false);
         for (i, r) in rows.iter().enumerate() {
             if self.tab != Tab::All && Tab::category(r) != self.tab {
@@ -161,6 +180,7 @@ impl View {
             }
             self.visible.push(i);
             self.eligible[i] = self.exclusion(r).is_none();
+            self.has_eligible |= self.eligible[i];
         }
         let desc = self.descending;
         self.visible.sort_unstable_by(|&a, &b| {
@@ -170,25 +190,41 @@ impl View {
                 Sort::Download => compare(x.download_bps, y.download_bps, desc),
                 Sort::Upload => compare(x.upload_bps, y.upload_bps, desc),
                 Sort::Latency => compare(x.latency, y.latency, desc),
+                Sort::Native => compare(x.native_latency, y.native_latency, desc),
                 Sort::Jitter => compare(x.jitter, y.jitter, desc),
                 Sort::Loss => compare(x.packet_loss, y.packet_loss, desc),
             };
             ord.then_with(|| x.name.cmp(&y.name))
         });
-        self.sync_selection();
+        self.sync_selection(rows);
     }
-    pub(super) fn sync_selection(&mut self) {
-        self.hidden = self
-            .selected
-            .iter()
-            .filter(|&&i| !self.eligible.get(i).copied().unwrap_or(false))
-            .count();
+    pub(super) fn sync_selection(&mut self, rows: &[NodeResult]) {
         self.filtered.clear();
         self.filtered.extend(
             self.visible.iter().copied().filter(|&i| {
                 self.eligible[i] && (!self.only_selected || self.selected.contains(&i))
             }),
         );
+        // Keep all rows selectable. Removing the winner must immediately promote
+        // the next-fastest checked row without re-running the search.
+        self.redundant.clear();
+        if self.fastest_per_ip {
+            let kept = crate::core::stats::fastest_indices(rows, &self.filtered);
+            if kept.len() < self.filtered.len() {
+                self.redundant.extend(self.filtered.iter().copied());
+                for i in &kept {
+                    self.redundant.remove(i);
+                }
+                self.filtered = kept;
+            }
+        }
+        self.hidden = self
+            .selected
+            .iter()
+            .filter(|&&i| {
+                !self.eligible.get(i).copied().unwrap_or(false) || self.redundant.contains(&i)
+            })
+            .count();
     }
     pub(super) fn toggle_sort(&mut self, key: Sort) {
         self.descending = if self.sort == key {
@@ -255,7 +291,7 @@ mod tests {
         rows[1].latency = Some(929);
         let mut view = View::new(&UiPrefs::default());
         view.refresh(&rows);
-        view.select_visible();
+        view.select_visible(&rows);
         assert_eq!(view.selected.len(), 3);
         assert_eq!(view.filtered, [0, 1]);
         view.recompile(&UiPrefs {
@@ -269,11 +305,79 @@ mod tests {
         view.recompile(&UiPrefs::default());
         view.refresh(&rows);
         assert_eq!(view.filtered, [0, 1]);
-        view.clear_selection();
+        view.clear_selection(&rows);
         assert!(!view.only_selected && view.selected.is_empty());
         assert_eq!(view.filtered, [0, 1]);
     }
 
+    #[test]
+    fn ip_deduplication_is_applied_to_final_candidates_only() {
+        let mut rows = vec![
+            fixture("HK-1", "done", 3.),
+            fixture("HK-2", "done", 8.),
+            fixture("JP", "done", 15.),
+            fixture("HK-3", "done", 12.),
+            fixture("HK-4", "done", 1.),
+            fixture("HK-5", "done", 2.),
+        ];
+        for row in &mut rows[..4] {
+            row.ip_info = Some(
+                serde_json::from_value(serde_json::json!({
+                    "ip":"192.0.2.1","label":"演示"
+                }))
+                .unwrap(),
+            );
+        }
+        let mut prefs = UiPrefs {
+            fastest_per_ip: true,
+            exclude_regex: "HK-3".into(),
+            ..Default::default()
+        };
+        let mut view = View::new(&prefs);
+        view.query = "HK".into();
+        view.toggle_sort(Sort::Name);
+        view.refresh(&rows);
+        assert_eq!(view.visible, [0, 1, 3, 4, 5]);
+        assert_eq!(view.filtered, [1, 4, 5]);
+        assert_eq!(view.redundant, HashSet::from([0]));
+        view.select_exportable(&rows);
+        assert_eq!(view.selected, HashSet::from([1, 4, 5]));
+        assert_eq!(view.hidden, 0);
+        view.select_visible(&rows);
+        assert_eq!(view.hidden, 2);
+        view.selected.remove(&1);
+        view.sync_selection(&rows);
+        assert_eq!(view.filtered, [0, 4, 5]);
+        assert_eq!(view.hidden, 1);
+        assert!(view.redundant.is_empty());
+        view.clear_selection(&rows);
+        prefs.fastest_per_ip = false;
+        view.recompile(&prefs);
+        view.refresh(&rows);
+        assert_eq!(view.filtered, [0, 1, 4, 5]);
+        assert!(view.redundant.is_empty());
+    }
+
+    #[test]
+    fn switching_sources_does_not_report_a_previous_speed_as_live() {
+        let mut r = fixture("HK", "download", 0.);
+        r.curve_bps = vec![1024.];
+        r.source_samples.push(crate::core::engine::SourceSample {
+            url: "https://demo.test".into(),
+            bps: None,
+            error: None,
+            transfer_ms: 100.,
+            bytes: 512,
+            warmup_bytes: 512,
+        });
+        assert_eq!(dashboard::live_speed(&r), None);
+        r.source_samples[0].transfer_ms = 320.;
+        r.source_samples[0].bytes = 2048;
+        r.curve_bps.push(4096.);
+        assert_eq!(dashboard::live_speed(&r), Some(4096.));
+        r.status = "done".into();
+        assert_eq!(dashboard::live_speed(&r), None);
+    }
     #[test]
     fn pending_cancelled_and_skipped_are_not_failed() {
         let rows = ["pending", "skipped", "aborted", "error"].map(|k| fixture("x", k, 0.));

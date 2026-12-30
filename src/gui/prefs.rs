@@ -4,6 +4,7 @@ pub(super) enum TestPreset {
     Turbo,
     #[default]
     Standard,
+    Precise,
     Custom,
 }
 
@@ -16,6 +17,11 @@ pub(super) struct UiPrefs {
     pub(super) remember_source: bool,
     pub(super) services: HashSet<String>,
     pub(super) user_agent: String,
+    pub(super) unit: SpeedUnit,
+    pub(super) fastest_per_ip: bool,
+    pub(super) download_source: DownloadSource,
+    pub(super) compare_native: bool,
+    pub(super) warmup_ms: Option<u64>,
     pub(super) preset: TestPreset,
     pub(super) limit: usize,
     pub(super) latency_rounds: usize,
@@ -62,6 +68,11 @@ impl Default for UiPrefs {
             remember_source: false,
             services: list_services().into_iter().map(|s| s.id).collect(),
             user_agent: DEFAULT_UA.to_string(),
+            unit: SpeedUnit::default(),
+            fastest_per_ip: false,
+            download_source: DownloadSource::Auto,
+            compare_native: false,
+            warmup_ms: None,
             preset: TestPreset::Standard,
             limit: 0,
             latency_rounds: 3,
@@ -102,7 +113,9 @@ impl Default for UiPrefs {
 
 impl UiPrefs {
     pub(super) fn apply_preset(&mut self, preset: TestPreset) {
+        let previous = self.download_warmup();
         self.preset = preset;
+        self.warmup_ms = (preset == TestPreset::Custom).then_some(previous);
         match preset {
             TestPreset::Turbo => {
                 self.latency_rounds = 1;
@@ -122,20 +135,38 @@ impl UiPrefs {
                 self.duration_s = 4;
                 self.max_latency_ms = 0;
             }
+            TestPreset::Precise => {
+                self.latency_rounds = 5;
+                self.latency_timeout_ms = 5000;
+                self.latency_concurrency = 6;
+                self.concurrency = 1;
+                self.download_streams = 4;
+                self.duration_s = 8;
+                self.max_latency_ms = 0;
+            }
             TestPreset::Custom => {}
         }
     }
 
+    pub(super) fn download_warmup(&self) -> u64 {
+        self.warmup_ms
+            .unwrap_or(match self.preset {
+                TestPreset::Turbo => 0,
+                TestPreset::Precise => 1000,
+                _ => 500,
+            })
+            .min(5000)
+    }
     pub(super) fn preset_summary(&self) -> String {
         let warmup = if self.warmup() {
-            "预热+重试"
+            "延迟预热与重试"
         } else {
-            "无预热/重试"
+            "单轮快速探测"
         };
         let limit = if self.max_latency_ms == 0 {
             String::new()
         } else {
-            format!(" · 跳过 >{}ms 节点", self.max_latency_ms)
+            format!(" · >{}ms 跳过下载", self.max_latency_ms)
         };
         format!(
             "延迟 {}轮/{}并发 · 下载 {}s/{}并发×{}流 · {warmup}{limit}",
@@ -219,7 +250,9 @@ impl UiPrefs {
 
     pub(super) fn request(&self, core: &CoreInfo) -> TestRequest {
         let warmup = self.warmup();
-        let config = SpeedTestConfig {
+        let mut config = SpeedTestConfig {
+            download_warmup_ms: self.download_warmup(),
+            compare_native: self.compare_native,
             latency_rounds: self.latency_rounds,
             latency_timeout_ms: self.latency_timeout_ms,
             latency_concurrency: self.latency_concurrency,
@@ -249,10 +282,11 @@ impl UiPrefs {
             download_timeout_bonus_ms: match self.preset {
                 TestPreset::Standard => 5000,
                 TestPreset::Turbo => 3500,
-                TestPreset::Custom => 6000,
+                TestPreset::Custom | TestPreset::Precise => 6000,
             },
             ..Default::default()
         };
+        self.download_source.apply(&mut config);
         TestRequest {
             core: core.path.clone().into(),
             source: self.source.trim().into(),
@@ -287,6 +321,32 @@ impl UiPrefs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn precise_preserves_caps_and_custom_preserves_warmup() {
+        let mut p = UiPrefs {
+            max_download_mb: 17,
+            traffic_cap_mb: 42,
+            compare_native: true,
+            download_source: DownloadSource::Multi,
+            ..Default::default()
+        };
+        p.apply_preset(TestPreset::Precise);
+        let req = p.request(&CoreInfo {
+            path: "test".into(),
+            version: "demo".into(),
+        });
+        assert_eq!(req.config.download_duration_ms, 8000);
+        assert_eq!(req.config.download_streams, 4);
+        assert_eq!(req.config.download_concurrency, 1);
+        assert_eq!(req.config.download_max_bytes, 17 << 20);
+        assert_eq!(req.config.total_traffic_cap_bytes, 42 << 20);
+        assert!(req.config.multi_source && req.config.compare_native);
+        p.apply_preset(TestPreset::Custom);
+        assert_eq!(p.download_warmup(), 1000);
+        p.apply_preset(TestPreset::Turbo);
+        assert_eq!(p.download_warmup(), 0);
+    }
+
     #[test]
     fn presets_preserve_optional_checks_and_report_actual_limits() {
         let mut prefs = UiPrefs {

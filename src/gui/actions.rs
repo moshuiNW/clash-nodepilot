@@ -22,6 +22,69 @@ pub(super) enum Event {
     Panic,
 }
 
+struct Single {
+    core: PathBuf,
+    ipv6: bool,
+    config: SpeedTestConfig,
+    proxy: ProxyEntry,
+}
+enum Job {
+    Full(Box<TestRequest>),
+    Single(Box<Single>),
+}
+
+impl Session {
+    fn finish_retest(
+        &mut self,
+        outcome: Result<TestSnapshot, String>,
+        cancelled: bool,
+    ) -> (String, bool) {
+        let Some(i) = self.retest else {
+            return ("无复测任务".into(), true);
+        };
+        self.elapsed += self.prior_elapsed;
+        let message = match outcome {
+            Ok(s) => {
+                let interrupted = cancelled || s.phase == "aborted";
+                let success = !interrupted
+                    && s.results
+                        .first()
+                        .is_some_and(|r| r.name == self.rows[i].name && r.is_usable());
+                let reason = s
+                    .results
+                    .first()
+                    .and_then(|r| r.error.clone())
+                    .unwrap_or_else(|| "无有效下载样本".into());
+                self.update(s);
+                if success {
+                    self.prior = None;
+                    ("复测完成，已更新此节点".into(), false)
+                } else if interrupted {
+                    ("复测已停止，保留原结果".into(), false)
+                } else {
+                    (format!("复测未更新，保留原结果 · {reason}"), true)
+                }
+            }
+            Err(_) if cancelled => ("复测已停止，保留原结果".into(), false),
+            Err(e) => (format!("复测失败，保留原结果 · {e}"), true),
+        };
+        if let Some(previous) = self.prior.take() {
+            self.rows[i] = *previous;
+        }
+        self.stats = Stats::new(&self.rows);
+        self.retest = None;
+        self.label = if message.1 {
+            "复测失败"
+        } else if cancelled {
+            "复测已停止"
+        } else {
+            "复测完成"
+        }
+        .into();
+        message
+    }
+}
+
 impl NodePilotApp {
     pub(super) fn log(&mut self, message: impl Into<String>) {
         if self.logs.len() >= 500 {
@@ -174,11 +237,66 @@ impl NodePilotApp {
         if self.prefs.save().is_err() {
             self.notify("无法写入偏好设置，本次测速继续", true);
         }
+        self.submit(ctx, cancel, Job::Full(Box::new(request)));
+    }
+
+    pub(super) fn start_retest(&mut self, ctx: &Context, i: usize) {
+        if self.session.running() || self.exporting || self.closing || self.checking {
+            return;
+        }
+        let Some(core) = self.core.as_ref() else {
+            self.notify("请先选择内核", true);
+            return;
+        };
+        let Some((row, params)) = self
+            .session
+            .rows
+            .get(i)
+            .zip(self.session.parameters.as_ref())
+        else {
+            return;
+        };
+        let Some(proxy) = self.session.source.proxies.get(&row.name).cloned() else {
+            self.notify("原始节点配置不可用，请重新导入", true);
+            return;
+        };
+        let mut config = params.config.clone();
+        if self.session.budget > 0 {
+            config.total_traffic_cap_bytes = self.session.budget.saturating_sub(self.session.bytes);
+            if config.total_traffic_cap_bytes == 0 {
+                self.notify("总流量预算已用完，请新建任务后再测速", true);
+                return;
+            }
+        }
+        let job = Job::Single(Box::new(Single {
+            core: core.path.clone().into(),
+            ipv6: params.ipv6,
+            config,
+            proxy,
+        }));
+        let cancel = CancellationToken::new();
+        self.session.retest = Some(i);
+        self.session.prior = Some(Box::new(row.clone()));
+        self.session.prior_bytes = self.session.bytes;
+        self.session.prior_elapsed = self.session.elapsed;
+        self.session.started = Some(Instant::now());
+        self.session.cancel = Some(cancel.clone());
+        self.session.label = "准备复测".into();
+        self.session.done = 0;
+        self.session.total = 1;
+        self.notice = None;
+        self.pane = None;
+        self.preview = None;
+        self.log(format!("复测第 {} 个节点，沿用本次参数和剩余预算", i + 1));
+        self.submit(ctx, cancel, job);
+    }
+
+    fn submit(&self, ctx: &Context, cancel: CancellationToken, job: Job) {
         let tx = self.tx.clone();
         let latest = Arc::clone(&self.latest);
         let ctx_worker = ctx.clone();
         self.spawn(ctx, async move {
-            let out = run_test(request, cancel, move |event| {
+            let emit = move |event| {
                 match event {
                     RunEvent::Engine(EngineEvent::Progress(snap)) => {
                         if let Ok(mut slot) = latest.lock() {
@@ -190,8 +308,13 @@ impl NodePilotApp {
                     }
                 }
                 ctx_worker.request_repaint();
-            })
-            .await;
+            };
+            let out = match job {
+                Job::Full(req) => run_test(*req, cancel, emit).await,
+                Job::Single(one) => {
+                    retest_node(one.core, one.ipv6, one.config, one.proxy, cancel, emit).await
+                }
+            };
             Event::Complete(out.map_err(|e| e.to_string()))
         });
     }
@@ -273,7 +396,9 @@ impl NodePilotApp {
                 doc,
                 proxies,
                 ready,
+                counts,
             } => {
+                self.session.imports = counts;
                 self.log(format!("可测速端口 {ready} / {}", proxies.len()));
                 self.session.source = Arc::new(SourceData {
                     doc: Some(doc),
@@ -282,7 +407,11 @@ impl NodePilotApp {
             }
             RunEvent::Engine(EngineEvent::Phase(p)) => {
                 if let Some(label) = p.label {
-                    self.session.label = label;
+                    self.session.label = if self.session.retest.is_some() {
+                        format!("复测 · {label}")
+                    } else {
+                        label
+                    };
                     self.session.done = 0;
                     self.session.total = p.total.unwrap_or_default();
                 }
@@ -300,6 +429,15 @@ impl NodePilotApp {
             .take()
             .map(|t| t.elapsed())
             .unwrap_or_default();
+        if self.session.retest.is_some() {
+            let (msg, err) = self.session.finish_retest(outcome, cancelled);
+            self.view.dirty = true;
+            if self.view.tab == Tab::Pending {
+                self.view.tab = Tab::All;
+            }
+            self.notify(msg, err);
+            return;
+        }
         match outcome {
             Ok(s) => {
                 let label = if s.phase == "aborted" || cancelled {
@@ -397,7 +535,18 @@ impl NodePilotApp {
                     self.exporting = false;
                     if let Some(c) = self.session.cancel.take() {
                         c.cancel();
-                        self.setup = true;
+                        if self.session.retest.is_some() {
+                            self.session.elapsed = self
+                                .session
+                                .started
+                                .take()
+                                .map(|t| t.elapsed())
+                                .unwrap_or_default();
+                            self.session.finish_retest(Err("后台异常".into()), false);
+                            self.view.dirty = true;
+                        } else {
+                            self.setup = true;
+                        }
                     }
                     self.notify("后台任务异常结束，请重试或查看 crash.log", true);
                 }
@@ -407,6 +556,52 @@ impl NodePilotApp {
         if let Some(s) = snap.filter(|_| self.session.running()) {
             self.session.update(s);
             self.view.dirty = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn row(name: &str, speed: f64) -> NodeResult {
+        let p = ProxyEntry {
+            name: name.into(),
+            server: "127.0.0.1".into(),
+            port: 80,
+            proxy_type: "http".into(),
+            origin: "test".into(),
+            raw: Default::default(),
+        };
+        let mut row = NodeResult::pending(&p, 80);
+        row.download_bps = Some(speed);
+        row.latency = Some(42);
+        row.status = "done".into();
+        row
+    }
+    fn snapshot(speed: f64) -> TestSnapshot {
+        let mut snap = crate::core::engine::SpeedTestEngine::new().snapshot();
+        snap.results = vec![row("second", speed)];
+        snap.total_bytes_used = 70;
+        snap
+    }
+
+    #[test]
+    fn retest_replaces_only_target_and_accounts_once() {
+        for (new, stop, expected) in [(30., true, 20.), (0., false, 20.), (11., false, 11.)] {
+            let mut session = Session {
+                rows: vec![row("first", 10.), row("second", 20.)],
+                retest: Some(1),
+                prior: Some(Box::new(row("second", 20.))),
+                prior_bytes: 100,
+                ..Default::default()
+            };
+            session.update(snapshot(24.));
+            session.finish_retest(Ok(snapshot(new)), stop);
+            assert_eq!(session.rows.len(), 2);
+            assert_eq!(session.rows[0].download_bps, Some(10.));
+            assert_eq!(session.rows[1].download_bps, Some(expected));
+            assert_eq!(session.bytes, 170);
+            assert!(session.retest.is_none() && session.prior.is_none());
         }
     }
 }

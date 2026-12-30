@@ -5,11 +5,15 @@ use crate::core::{
     },
     exporter::{default_export_name, export_names, write_export, ExportOptions},
     finder::{find_core, verify_core, CoreInfo},
+    measurement::{DownloadSource, SpeedUnit},
     server::{start_local_sub_server, LocalSubServer},
-    stats::{fmt_bytes, fmt_speed},
+    stats::fmt_bytes,
     subscription::{source_label, ProxyEntry, DEFAULT_UA},
     unlock::list_services,
-    workflow::{prepare_export, run_test, validate_request, RunEvent, TestRequest},
+    workflow::{
+        prepare_export, retest_node, run_test, validate_request, ImportCounts, RunEvent,
+        TestRequest,
+    },
 };
 use crate::platform::{
     detect_system_proxy_warning, read_clipboard_text, state_file_path, write_clipboard_text,
@@ -55,6 +59,11 @@ struct SourceData {
 
 #[derive(Default)]
 struct Session {
+    imports: ImportCounts,
+    retest: Option<usize>,
+    prior: Option<Box<NodeResult>>,
+    prior_bytes: u64,
+    prior_elapsed: Duration,
     source: Arc<SourceData>,
     source_label: String,
     rows: Vec<NodeResult>,
@@ -81,11 +90,22 @@ impl Session {
             .is_some_and(CancellationToken::is_cancelled)
     }
     fn update(&mut self, s: TestSnapshot) {
-        self.rows = s.results;
+        if let Some(i) = self.retest {
+            if let Some(r) = s
+                .results
+                .into_iter()
+                .next()
+                .filter(|r| r.name == self.rows[i].name)
+            {
+                self.rows[i] = r;
+            }
+        } else {
+            self.rows = s.results;
+        }
         self.stats = Stats::new(&self.rows);
         self.done = s.phase_done;
         self.total = s.phase_total;
-        self.bytes = s.total_bytes_used;
+        self.bytes = self.prior_bytes.saturating_add(s.total_bytes_used);
     }
 }
 
@@ -105,6 +125,7 @@ struct Preview {
 }
 
 struct NodePilotApp {
+    request_retest: Option<usize>,
     rt: tokio::runtime::Runtime,
     tx: mpsc::UnboundedSender<Event>,
     rx: mpsc::UnboundedReceiver<Event>,
@@ -143,6 +164,7 @@ impl NodePilotApp {
         });
         let (tx, rx) = mpsc::unbounded_channel();
         let app = Self {
+            request_retest: None,
             rt,
             tx,
             rx,
@@ -362,6 +384,9 @@ impl eframe::App for NodePilotApp {
                 }
             });
         self.dialog(ctx, p);
+        if let Some(i) = self.request_retest.take() {
+            self.start_retest(ctx, i);
+        }
     }
 }
 

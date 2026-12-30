@@ -350,6 +350,11 @@ fn parse_single_uri(line: &str) -> Option<Mapping> {
 
 /// Try parsing a Base64-encoded or plain-text URI share-link list into a Clash YAML Value.
 pub fn try_parse_uri_subscription(text: &str) -> Option<Value> {
+    parse_counted(text).map(|(doc, _)| doc)
+}
+
+/// Include unrecognized links in import statistics, without retaining their contents.
+pub(super) fn parse_counted(text: &str) -> Option<(Value, usize)> {
     let trimmed = text.trim().trim_start_matches('\u{feff}');
     if trimmed.is_empty() {
         return None;
@@ -365,9 +370,16 @@ pub fn try_parse_uri_subscription(text: &str) -> Option<Value> {
         return None;
     }
     let mut seq = Vec::new();
-    for line in decoded.lines() {
+    let mut rejected = 0;
+    for line in decoded
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+    {
         if let Some(m) = parse_single_uri(line) {
             seq.push(Value::Mapping(m));
+        } else {
+            rejected += 1;
         }
     }
     if seq.is_empty() {
@@ -375,5 +387,5 @@ pub fn try_parse_uri_subscription(text: &str) -> Option<Value> {
     }
     let mut root = Mapping::new();
     root.insert("proxies".into(), Value::Sequence(seq));
-    Some(Value::Mapping(root))
+    Some((Value::Mapping(root), rejected))
 }

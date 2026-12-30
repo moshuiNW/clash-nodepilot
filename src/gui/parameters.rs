@@ -6,7 +6,7 @@ pub(super) struct Parameters {
     pub(super) config: SpeedTestConfig,
     limit: usize,
     dedup: bool,
-    ipv6: bool,
+    pub(super) ipv6: bool,
 }
 
 impl Parameters {
@@ -14,6 +14,7 @@ impl Parameters {
         Self {
             preset: match mode {
                 TestPreset::Standard => "标准",
+                TestPreset::Precise => "精准",
                 TestPreset::Turbo => "极速",
                 TestPreset::Custom => "自定义",
             },
@@ -27,12 +28,13 @@ impl Parameters {
     pub(super) fn summary(&self) -> String {
         let c = &self.config;
         format!(
-            "{}  ·  延迟 {} 轮  ·  下载 {} 秒 × {} 流  ·  {} 节点并发",
+            "{}  ·  延迟 {} 轮  ·  下载 {} 秒 × {} 流  ·  {} 节点并发  ·  {}",
             self.preset,
             c.latency_rounds,
             c.download_duration_ms as f64 / 1000.,
             c.download_streams,
-            c.download_concurrency
+            c.download_concurrency,
+            DownloadSource::from_config(c).label()
         )
     }
 
@@ -109,6 +111,19 @@ impl Parameters {
                     ),
                 );
                 pair(
+                    "测速源",
+                    if c.multi_source {
+                        "多源综合 · Google、Cloudflare、南京大学".into()
+                    } else {
+                        DownloadSource::from_config(c).label().into()
+                    },
+                );
+                pair(
+                    "下载预热",
+                    format!("{} ms，计入流量预算", c.download_warmup_ms),
+                );
+                pair("内核延迟对照", toggle(c.compare_native).into());
+                pair(
                     "流量预算",
                     format!(
                         "单节点下载 {}，总预算 {}",
@@ -156,7 +171,7 @@ impl Parameters {
                 pair(
                     "节点处理",
                     format!(
-                        "按端点去重{}，打散网段{}",
+                        "按完整配置去重{}，打散网段{}",
                         toggle(self.dedup),
                         toggle(c.shuffle_by_subnet)
                     ),

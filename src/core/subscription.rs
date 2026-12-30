@@ -1,7 +1,7 @@
 // Fetch and normalize Clash/Mihomo configuration from a URL or local file,
 // with streaming size enforcement, Base64/URI share-link parsing, local/remote
 // proxy-provider support (including filter/exclude-filter/override), and
-// optional endpoint deduplication.
+// optional full-configuration deduplication.
 mod provider;
 mod uri;
 
@@ -88,6 +88,8 @@ pub struct ProxySummary {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct LoadedSubscription {
+    pub raw_count: usize,
+    pub provider_filtered: usize,
     pub proxies: Vec<ProxyEntry>,
     pub warnings: Vec<String>,
     /// Display label only. Do not copy raw subscription material into logs.
@@ -384,29 +386,29 @@ fn push_proxy_entry(
     });
 }
 
-/// Deduplicate proxies sharing the exact same `(type, server, port)` endpoint,
-/// preserving the first occurrence. Returns `(deduped, removed_count)`.
-pub fn dedup_proxies_by_endpoint(proxies: Vec<ProxyEntry>) -> (Vec<ProxyEntry>, usize) {
-    let mut seen: HashSet<(String, String, u16)> = HashSet::with_capacity(proxies.len());
-    let mut out = Vec::with_capacity(proxies.len());
-    let mut removed = 0usize;
-    for p in proxies {
-        if p.server.is_empty() || p.port == 0 {
-            out.push(p);
-            continue;
+/// Keep the first occurrence of an identical connection configuration.
+/// YAML mappings compare and hash independently of key order, including nested
+/// mappings. Only the top-level display name is ignored. Sequence order matters.
+pub fn dedup_proxies_by_endpoint(mut proxies: Vec<ProxyEntry>) -> (Vec<ProxyEntry>, usize) {
+    let initial = proxies.len();
+    let mut seen = HashSet::with_capacity(initial);
+    proxies.retain(|p| {
+        let mut settings = p.raw.clone();
+        settings.remove("name");
+        // Older callers may supply only the parsed endpoint. Never collapse
+        // incomplete endpoints for which no connection settings are available.
+        if settings.is_empty() && (p.proxy_type.is_empty() || p.server.is_empty() || p.port == 0) {
+            return true;
         }
-        let key = (
+        seen.insert((
             p.proxy_type.to_ascii_lowercase(),
             p.server.to_ascii_lowercase(),
             p.port,
-        );
-        if seen.insert(key) {
-            out.push(p);
-        } else {
-            removed += 1;
-        }
-    }
-    (out, removed)
+            settings,
+        ))
+    });
+    let removed = initial - proxies.len();
+    (proxies, removed)
 }
 
 pub async fn collect_proxies<F>(
@@ -426,11 +428,25 @@ pub async fn collect_proxies_with_base<F>(
     user_agent: &str,
     include_providers: bool,
     base_dir: Option<&Path>,
-    mut log_cb: F,
+    log_cb: F,
 ) -> (Vec<ProxyEntry>, Vec<String>)
 where
     F: FnMut(String),
 {
+    let (proxies, warnings, _, _) =
+        collect_counted(doc, user_agent, include_providers, base_dir, log_cb).await;
+    (proxies, warnings)
+}
+
+async fn collect_counted(
+    doc: &Value,
+    user_agent: &str,
+    include_providers: bool,
+    base_dir: Option<&Path>,
+    mut log_cb: impl FnMut(String),
+) -> (Vec<ProxyEntry>, Vec<String>, usize, usize) {
+    let mut raw_count = proxy_list(doc).map_or(0, Vec::len);
+    let mut provider_filtered = 0;
     let mut proxies: Vec<ProxyEntry> = Vec::new();
     let mut seen_names = HashMap::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -462,6 +478,8 @@ where
                 let Some(batch) = pending.next().await else {
                     break;
                 };
+                raw_count += batch.raw_count;
+                provider_filtered += batch.filtered;
                 warnings.extend(batch.warnings);
                 let before = proxies.len();
                 for entry in batch.entries {
@@ -482,7 +500,7 @@ where
         }
     }
 
-    (proxies, warnings)
+    (proxies, warnings, raw_count, provider_filtered)
 }
 
 fn proxy_list(doc: &Value) -> Option<&Vec<Value>> {
@@ -490,8 +508,10 @@ fn proxy_list(doc: &Value) -> Option<&Vec<Value>> {
         .or_else(|| doc.get("proxies").and_then(Value::as_sequence))
 }
 
-fn parse_document(text: &str, label: &str) -> Result<Value, SubscriptionError> {
-    parse_yaml(text, label).or_else(|err| try_parse_uri_subscription(text).ok_or(err))
+fn parse_document(text: &str, label: &str) -> Result<(Value, usize), SubscriptionError> {
+    parse_yaml(text, label)
+        .map(|doc| (doc, 0))
+        .or_else(|err| uri::parse_counted(text).ok_or(err))
 }
 
 pub async fn load_proxies<FL, FA>(
@@ -521,7 +541,7 @@ where
     }
     let multiline = source.contains(['\r', '\n']);
     let path = Path::new(source);
-    let (doc, bytes, base_dir) = if !multiline && look_like_url(source) {
+    let ((doc, rejected), bytes, base_dir) = if !multiline && look_like_url(source) {
         let (text, bytes) =
             fetch_subscription_text(source, ua, &[], 3, 20_000, &mut on_attempt).await?;
         (parse_document(&text, "订阅")?, bytes, None)
@@ -542,7 +562,7 @@ where
         || source.starts_with("proxy-providers:")
     {
         (parse_document(source, "粘贴内容")?, source.len(), None)
-    } else if let Some(doc) = try_parse_uri_subscription(source) {
+    } else if let Some(doc) = uri::parse_counted(source) {
         log_cb("已自动识别 Base64 或节点链接".into());
         (doc, source.len(), None)
     } else {
@@ -554,7 +574,7 @@ where
         return Err(SubscriptionError::Message(reason.into()));
     };
 
-    let (proxies, warnings) = collect_proxies_with_base(
+    let (proxies, warnings, raw_count, provider_filtered) = collect_counted(
         &doc,
         ua,
         include_providers,
@@ -574,6 +594,8 @@ where
     }
 
     Ok(LoadedSubscription {
+        raw_count: raw_count + rejected,
+        provider_filtered,
         proxies,
         warnings,
         source: source_label(source),
@@ -633,6 +655,42 @@ proxies:
         assert_eq!(list.len(), 4);
     }
 
+    #[tokio::test]
+    async fn mixed_uri_import_counts_rejected_links_but_not_comments() {
+        let lines = "# note\n\nunsupported://example.invalid\ntrojan://example@127.0.0.1:80#one";
+        for input in [lines.to_owned(), STANDARD.encode(lines)] {
+            let data = load_proxies(&input, None, false, |_| {}, |_, _| {})
+                .await
+                .unwrap();
+            assert_eq!((data.raw_count, data.proxies.len()), (2, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_totals_account_for_provider_filters_and_invalid_entries() {
+        let source = r#"proxies:
+  - {name: valid, type: http, server: localhost, port: 80}
+  - {name: invalid, type: http, server: localhost, port: 99999}
+proxy-providers:
+  sample:
+    filter: "^keep"
+    payload:
+      - {name: keep, type: http, server: localhost, port: 81}
+      - {name: exclude, type: http, server: localhost, port: 82}
+"#;
+        let loaded = load_proxies(source, None, true, |_| {}, |_, _| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                loaded.raw_count,
+                loaded.provider_filtered,
+                loaded.proxies.len()
+            ),
+            (4, 1, 2)
+        );
+    }
+
     #[test]
     fn test_dedup_proxies_by_endpoint() {
         let mk = |name: &str, t: &str, s: &str, p: u16| ProxyEntry {
@@ -653,6 +711,42 @@ proxies:
         assert_eq!(deduped.len(), 2);
         assert_eq!(deduped[0].name, "A");
         assert_eq!(deduped[1].name, "C");
+
+        let (incomplete, removed) = dedup_proxies_by_endpoint(vec![
+            mk("D", "vless", "x.invalid", 0),
+            mk("E", "vless", "x.invalid", 0),
+        ]);
+        assert_eq!(removed, 0);
+        assert_eq!(incomplete.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn dedup_ignores_only_display_name_and_mapping_order() {
+        let yaml = r#"
+proxies:
+  - {name: A, type: vless, server: x.invalid, port: 443, uuid: first, servername: a.invalid, reality-opts: {public-key: k1, short-id: aa}}
+  - {port: 443, name: B, server: x.invalid, type: vless, servername: a.invalid, reality-opts: {short-id: aa, public-key: k1}, uuid: first}
+  - {name: C, type: vless, server: x.invalid, port: 443, uuid: other, servername: a.invalid, reality-opts: {public-key: k1, short-id: aa}}
+  - {name: D, type: vless, server: x.invalid, port: 443, uuid: first, servername: b.invalid, reality-opts: {public-key: k1, short-id: aa}}
+  - {name: E, type: vless, server: x.invalid, port: 443, uuid: first, servername: a.invalid, reality-opts: {public-key: k2, short-id: aa}}
+  - {name: F, type: vless, server: x.invalid, port: 443, uuid: first, servername: a.invalid, reality-opts: {public-key: k1, short-id: bb}}
+  - {name: G, type: trojan, server: x.invalid, port: 443, password: one, sni: a.invalid}
+  - {name: H, type: trojan, server: x.invalid, port: 443, password: two, sni: a.invalid}
+  - {name: I, type: trojan, server: x.invalid, port: 443, password: one, sni: b.invalid}
+  - {name: J, type: http, server: x.invalid, port: 80, headers: {name: one}, alpn: [h2, http/1.1]}
+  - {name: K, type: http, server: x.invalid, port: 80, headers: {name: two}, alpn: [h2, http/1.1]}
+  - {name: L, type: http, server: x.invalid, port: 80, headers: {name: one}, alpn: [http/1.1, h2]}
+"#;
+        let doc = parse_yaml(yaml, "test").unwrap();
+        let (nodes, warnings) = collect_proxies(&doc, DEFAULT_UA, false, |_| {}).await;
+        assert!(warnings.is_empty());
+        let (unique, removed) = dedup_proxies_by_endpoint(nodes);
+        assert_eq!(removed, 1);
+        assert_eq!(
+            unique.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["A", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L"]
+        );
+        assert_eq!(unique[0].raw["name"], "A");
     }
 
     #[tokio::test]

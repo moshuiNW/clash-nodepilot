@@ -2,7 +2,7 @@
 use super::{
     engine::{EngineEvent, NodeResult, SpeedTestConfig, SpeedTestEngine, TestSnapshot},
     exporter::{build_export_config, check_export_document, ExportOptions},
-    manager::{validate_config_with_core, CoreManager, CoreStartOptions},
+    manager::{validate_config_with_core, CoreManager, CoreStartOptions, NativeProbe},
     subscription::{dedup_proxies_by_endpoint, load_proxies, source_label, ProxyEntry},
     unlock::{list_services, read_probe_config, with_probe_config},
 };
@@ -23,6 +23,17 @@ pub struct TestRequest {
     pub ipv6: bool,
     pub config: SpeedTestConfig,
 }
+#[derive(Clone, Copy, Default, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportCounts {
+    pub original: usize,
+    pub provider_filtered: usize,
+    pub parsed: usize,
+    pub duplicates: usize,
+    pub limited: usize,
+    pub unavailable: usize,
+}
+
 pub enum RunEvent {
     Log(String),
     Starting(usize),
@@ -30,6 +41,7 @@ pub enum RunEvent {
         doc: serde_yaml_ng::Value,
         proxies: HashMap<String, ProxyEntry>,
         ready: usize,
+        counts: ImportCounts,
     },
     Engine(EngineEvent),
 }
@@ -85,11 +97,6 @@ pub(crate) async fn execute(
     let log = |message: String| emit(RunEvent::Log(redact(&message)));
     let source = req.source.trim();
     log(format!("读取{}", source_label(source)));
-    let probe_cfg = if req.config.unlock_enabled || req.config.ip_quality_enabled {
-        Some(read_probe_config().await?)
-    } else {
-        None
-    };
     let loaded = tokio::select! {
         biased;
         _=cancel.cancelled()=>return Err(anyhow!("已取消测速")),
@@ -98,24 +105,107 @@ pub(crate) async fn execute(
         })=>res.map_err(|e|anyhow!("{}",redact(&e.to_string())))?,
     };
     let mut proxies = loaded.proxies;
-    log(format!("解析到 {} 个节点", proxies.len()));
+    let mut counts = ImportCounts {
+        original: loaded.raw_count,
+        provider_filtered: loaded.provider_filtered,
+        parsed: proxies.len(),
+        ..Default::default()
+    };
+    log(format!(
+        "原始条目 {} · Provider 过滤 {} · 无效或不可测 {} · 解析到 {} 个节点",
+        counts.original,
+        counts.provider_filtered,
+        counts
+            .original
+            .saturating_sub(counts.provider_filtered + counts.parsed),
+        counts.parsed
+    ));
     for warning in loaded.warnings {
         log(format!("警告：{warning}"));
     }
     if req.dedup {
         let (unique, removed) = dedup_proxies_by_endpoint(proxies);
         proxies = unique;
+        counts.duplicates = removed;
         if removed > 0 {
             log(format!("去重移除 {removed} 个节点"));
         }
     }
     if req.limit > 0 && proxies.len() > req.limit {
+        counts.limited = proxies.len() - req.limit;
         proxies.truncate(req.limit);
         log(format!("按限额仅测前 {} 个节点", req.limit));
     }
     emit(RunEvent::Starting(proxies.len()));
-    let mut manager = CoreManager::new(req.core);
-    let options = CoreStartOptions { ipv6: req.ipv6 };
+    run_loaded(
+        RunInput {
+            core: req.core,
+            ipv6: req.ipv6,
+            config: req.config,
+            proxies,
+            original: Some((loaded.raw_doc, counts)),
+        },
+        cancel,
+        emit,
+        engine,
+    )
+    .await
+}
+
+struct RunInput {
+    core: PathBuf,
+    ipv6: bool,
+    config: SpeedTestConfig,
+    proxies: Vec<ProxyEntry>,
+    original: Option<(serde_yaml_ng::Value, ImportCounts)>,
+}
+
+/// Reuse the in-memory proxy rather than refetching or re-parsing the subscription.
+pub async fn retest_node(
+    core: PathBuf,
+    ipv6: bool,
+    mut config: SpeedTestConfig,
+    proxy: ProxyEntry,
+    cancel: CancellationToken,
+    emit: impl Fn(RunEvent) + Send + Sync + 'static,
+) -> Result<TestSnapshot> {
+    config.early_stop_count = 0;
+    run_loaded(
+        RunInput {
+            core,
+            ipv6,
+            config,
+            proxies: vec![proxy],
+            original: None,
+        },
+        cancel,
+        emit,
+        SpeedTestEngine::new(),
+    )
+    .await
+}
+
+async fn run_loaded(
+    input: RunInput,
+    cancel: CancellationToken,
+    emit: impl Fn(RunEvent) + Send + Sync + 'static,
+    engine: SpeedTestEngine,
+) -> Result<TestSnapshot> {
+    let RunInput {
+        core,
+        ipv6,
+        config,
+        mut proxies,
+        original,
+    } = input;
+    let log = |message: String| emit(RunEvent::Log(redact(&message)));
+    let probe_cfg = if config.unlock_enabled || config.ip_quality_enabled {
+        Some(read_probe_config().await?)
+    } else {
+        None
+    };
+    let mut manager = CoreManager::new(core);
+    let options = CoreStartOptions { ipv6 };
     let start = tokio::select! {
         biased;
         _=cancel.cancelled()=>Err(anyhow!("已取消测速")),
@@ -129,18 +219,39 @@ pub(crate) async fn execute(
         }
     };
     let ready = started.port_map.len();
-    // The engine only needs identity, endpoint and origin after the kernel starts.
-    let mut originals = HashMap::with_capacity(proxies.len());
-    for p in &mut proxies {
-        let raw = std::mem::take(&mut p.raw);
-        originals.insert(p.name.clone(), ProxyEntry { raw, ..p.clone() });
+    let engine = if config.compare_native {
+        match NativeProbe::new(&started) {
+            Ok(api) => engine.with_native(api),
+            Err(_) => {
+                log("警告：无法初始化内核延迟对照，将继续 HTTP 测试".into());
+                engine
+            }
+        }
+    } else {
+        engine
+    };
+    if let Some((doc, mut counts)) = original {
+        counts.unavailable = proxies.len().saturating_sub(ready);
+        if counts.unavailable > 0 {
+            log(format!(
+                "警告：{} 个节点的内核端口未就绪",
+                counts.unavailable
+            ));
+        }
+        // The engine only needs identity, endpoint and origin after the kernel starts.
+        let mut originals = HashMap::with_capacity(proxies.len());
+        for p in &mut proxies {
+            let raw = std::mem::take(&mut p.raw);
+            originals.insert(p.name.clone(), ProxyEntry { raw, ..p.clone() });
+        }
+        emit(RunEvent::Loaded {
+            doc,
+            counts,
+            proxies: originals,
+            ready,
+        });
     }
-    emit(RunEvent::Loaded {
-        doc: loaded.raw_doc,
-        proxies: originals,
-        ready,
-    });
-    let run = engine.run(proxies, started.port_map, req.config, cancel, move |ev| {
+    let run = engine.run(proxies, started.port_map, config, cancel, move |ev| {
         emit(RunEvent::Engine(ev))
     });
     let snapshot = if let Some(cfg) = probe_cfg {

@@ -4,7 +4,7 @@
 use crate::core::stats::{bytes_to_mbs, median, sample_stdev};
 use crate::core::subscription::ProxyEntry;
 use crate::core::tunnel::{
-    probe_latency_opts, timed_download_multi, timed_upload_with_opts, TunnelErrorKind,
+    probe_latency_opts, sampled_download_multi, timed_upload_with_opts, TunnelErrorKind,
 };
 use crate::core::unlock::{check_node, query_exit_ip, IpQualityInfo, UnlockResult};
 use chrono::Utc;
@@ -43,6 +43,12 @@ pub struct SpeedTestConfig {
     /// to saturate high-BDP / long-fat-network links.
     pub download_streams: usize,
     pub download_duration_ms: u64,
+    /// Optional pre-measurement interval on the same connections and byte budget.
+    pub download_warmup_ms: u64,
+    /// Benchmark the preferred URL and two additional unique sources in sequence.
+    pub multi_source: bool,
+    /// Record the core's own delay measurement alongside the HTTP probes.
+    pub compare_native: bool,
     pub download_timeout_bonus_ms: u64,
     /// Per-node download byte cap (0 = unlimited). Defaults to 50 MiB to prevent burning quota.
     pub download_max_bytes: u64,
@@ -85,6 +91,9 @@ impl Default for SpeedTestConfig {
             download_concurrency: 1,
             download_streams: 2,
             download_duration_ms: 4000,
+            download_warmup_ms: 0,
+            multi_source: false,
+            compare_native: false,
             download_timeout_bonus_ms: 5000,
             download_max_bytes: 50 * 1024 * 1024,
             total_traffic_cap_bytes: 0,
@@ -113,6 +122,19 @@ impl Default for SpeedTestConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SourceSample {
+    pub url: String,
+    /// Measured payload bytes per second. Failed sources have no speed.
+    pub bps: Option<f64>,
+    /// All accepted body bytes, including warmup and partial responses.
+    pub bytes: u64,
+    pub warmup_bytes: u64,
+    pub transfer_ms: f64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NodeResult {
     pub name: String,
     #[serde(rename = "type")]
@@ -125,6 +147,19 @@ pub struct NodeResult {
     pub packet_loss: Option<f64>,
     pub download_bps: Option<f64>,
     pub download_bytes: u64,
+    /// Consecutive ~250 ms windows from successful sources, in bytes per second.
+    #[serde(default)]
+    pub curve_bps: Vec<f64>,
+    #[serde(default)]
+    pub peak_bps: Option<f64>,
+    #[serde(default)]
+    pub stable_bps: Option<f64>,
+    #[serde(default)]
+    pub native_latency: Option<u64>,
+    #[serde(default)]
+    pub native_error: Option<String>,
+    #[serde(default)]
+    pub source_samples: Vec<SourceSample>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub download_url: Option<String>,
     pub upload_bps: Option<f64>,
@@ -151,6 +186,15 @@ impl NodeResult {
 
     pub fn is_failed(&self) -> bool {
         self.status == "error"
+    }
+
+    fn update_curve(&mut self, prefix_len: usize, current: &[f64]) {
+        // Replace only this source's provisional windows. Failed streams
+        // cannot contribute to the final peak or median.
+        self.curve_bps.truncate(prefix_len);
+        self.curve_bps.extend_from_slice(current);
+        self.peak_bps = self.curve_bps.iter().copied().reduce(f64::max);
+        self.stable_bps = median(&self.curve_bps);
     }
 
     fn fail(&mut self, reason: impl Into<String>) {
@@ -180,6 +224,12 @@ impl NodeResult {
             packet_loss: None,
             download_bps: None,
             download_bytes: 0,
+            curve_bps: Vec::new(),
+            peak_bps: None,
+            stable_bps: None,
+            native_latency: None,
+            native_error: None,
+            source_samples: Vec::new(),
             download_url: None,
             upload_bps: None,
             upload_bytes: 0,
@@ -491,6 +541,7 @@ pub struct SpeedTestEngine {
     run_lock: tokio::sync::Mutex<()>,
     inner: Mutex<EngineInner>,
     summary_only: bool,
+    native: Option<crate::core::manager::NativeProbe>,
 }
 
 impl Default for SpeedTestEngine {
@@ -508,7 +559,13 @@ impl SpeedTestEngine {
                 Arc::new(TrafficBudget::new(0)),
             )),
             summary_only: false,
+            native: None,
         }
+    }
+
+    pub fn with_native(mut self, api: crate::core::manager::NativeProbe) -> Self {
+        self.native = Some(api);
+        self
     }
 
     /// Omit node details from progress events, keeping run() and snapshot() complete.
@@ -606,9 +663,14 @@ impl SpeedTestEngine {
 
 fn download_urls(config: &SpeedTestConfig) -> Vec<&str> {
     let mut urls = vec![config.download_url.as_str()];
-    if config.download_fallback {
+    if config.multi_source || config.download_fallback {
+        let additional = if config.multi_source {
+            2
+        } else {
+            config.max_download_fallbacks
+        };
         for &url in DEFAULT_DOWNLOAD_URLS {
-            if urls.len() > config.max_download_fallbacks {
+            if urls.len() > additional {
                 break;
             }
             if !urls.contains(&url) {
@@ -617,6 +679,16 @@ fn download_urls(config: &SpeedTestConfig) -> Vec<&str> {
         }
     }
     urls
+}
+
+/// Keep independent, near-equal allocations across sources. Any unspent
+/// bytes go back to the global budget after the node finishes.
+fn source_allowance(budget: u64, index: usize, count: usize) -> Option<u64> {
+    if budget == u64::MAX {
+        return None;
+    }
+    let n = count as u64;
+    Some(budget / n + u64::from((index as u64) < budget % n))
 }
 
 /// All futures in one run borrow the same session. Each candidate settles
@@ -759,10 +831,28 @@ impl<F: Fn(EngineEvent)> Session<'_, F> {
             self.cancel,
         )
         .await;
+        // Run after the HTTP probes to avoid competing with their latency samples.
+        let native = if cfg.compare_native && !self.cancel.is_cancelled() {
+            Some(match &self.engine.native {
+                Some(api) => {
+                    let name = self.engine.inner.lock().unwrap().rows[i].name.clone();
+                    api.delay(&name, &cfg.latency_url, cfg.latency_timeout_ms, self.cancel)
+                        .await
+                }
+                None => Err("未连接内核延迟接口".into()),
+            })
+        } else {
+            None
+        };
         self.settle(i, |r| {
             if self.cancel.is_cancelled() {
                 r.abort();
                 return;
+            }
+            match native {
+                Some(Ok(ms)) => r.native_latency = Some(ms),
+                Some(Err(reason)) => r.native_error = Some(reason),
+                None => {}
             }
             if p.samples.is_empty() {
                 r.fail("延迟探测失败");
@@ -808,56 +898,122 @@ impl<F: Fn(EngineEvent)> Session<'_, F> {
             return;
         };
         self.begin(i, "download");
+        let reservation = quota.remaining;
         let mut consumed = 0;
+        let mut speeds = Vec::new();
         let mut last_error = None;
-        for &url in urls {
+        let duration = cfg
+            .download_duration_ms
+            .saturating_add(cfg.download_warmup_ms);
+        for (index, &url) in urls.iter().enumerate() {
             if quota.remaining == 0 || self.cancel.is_cancelled() {
                 break;
             }
-            let max_bytes = (quota.remaining != u64::MAX).then_some(quota.remaining);
-            let res = timed_download_multi(
+            let max_bytes = if cfg.multi_source {
+                source_allowance(reservation, index, urls.len())
+            } else {
+                (reservation != u64::MAX).then_some(quota.remaining)
+            };
+            if max_bytes == Some(0) {
+                break;
+            }
+            let prefix_len = {
+                let mut g = self.engine.inner.lock().unwrap();
+                let row = Arc::make_mut(&mut g.rows[i]);
+                row.source_samples.push(SourceSample {
+                    url: url.into(),
+                    bps: None,
+                    bytes: 0,
+                    warmup_bytes: 0,
+                    transfer_ms: 0.0,
+                    error: None,
+                });
+                row.curve_bps.len()
+            };
+            let mut charged = 0;
+            let source = sampled_download_multi(
                 url,
                 self.ports[i],
                 cfg.download_streams,
-                cfg.download_duration_ms
-                    .saturating_add(cfg.download_timeout_bonus_ms),
+                duration.saturating_add(cfg.download_timeout_bonus_ms),
                 max_bytes,
-                Some(cfg.download_duration_ms),
+                Some(duration),
                 cfg.verify_tls,
                 self.cancel,
+                cfg.download_warmup_ms,
+                |live| {
+                    quota.charge(live.bytes - charged);
+                    charged = live.bytes;
+                    {
+                        let mut g = self.engine.inner.lock().unwrap();
+                        let row = Arc::make_mut(&mut g.rows[i]);
+                        row.download_bytes = consumed + live.bytes;
+                        let sample = &mut row.source_samples[index];
+                        sample.bytes = live.bytes;
+                        sample.warmup_bytes = live.warmup_bytes;
+                        sample.transfer_ms = live.transfer_ms;
+                        row.update_curve(prefix_len, &live.curve_bps);
+                    }
+                    self.progress(false);
+                },
             )
             .await;
-            quota.charge(res.bytes);
+            let res = source.outcome;
+            // Only the tail since the most recent live tick still needs charging.
+            quota.charge(res.bytes - charged);
             consumed += res.bytes;
-            if self.cancel.is_cancelled() || res.aborted {
-                break;
+            if let Some(bps) = source.bps {
+                speeds.push(bps);
+            } else {
+                last_error = Some(res.error.unwrap_or_else(|| {
+                    if res.aborted {
+                        "已取消".into()
+                    } else {
+                        "下载未取得有效样本".into()
+                    }
+                }));
             }
-            if res.ok && res.sample_bytes > 0 {
-                let bps = rate(res.sample_bytes, res.transfer_ms, res.total_ms);
-                if cfg.early_stop_count > 0
-                    && bytes_to_mbs(bps, 1000.0) >= cfg.early_stop_min_mbs.max(0.0)
-                {
-                    let mut g = self.engine.inner.lock().unwrap();
-                    g.fast_found += 1;
-                    g.early_stopped = g.fast_found >= cfg.early_stop_count;
+            {
+                let mut g = self.engine.inner.lock().unwrap();
+                let row = Arc::make_mut(&mut g.rows[i]);
+                row.download_bytes = consumed;
+                let sample = &mut row.source_samples[index];
+                sample.bytes = res.bytes;
+                sample.warmup_bytes = source.warmup_bytes;
+                sample.transfer_ms = res.transfer_ms;
+                sample.bps = source.bps;
+                if source.bps.is_none() {
+                    sample.error = last_error.clone();
+                } else if row.download_url.is_none() {
+                    row.download_url = Some(url.to_owned());
                 }
-                self.settle(i, |r| {
-                    r.download_bps = Some(bps);
-                    r.download_url = Some(url.to_string());
-                    r.download_bytes = consumed;
-                    r.status = "done".into();
-                });
-                return;
+                row.update_curve(prefix_len, &source.curve_bps);
             }
-            last_error = res.error;
-            if res.error_kind == TunnelErrorKind::ProxyLayer {
+            if self.cancel.is_cancelled()
+                || res.aborted
+                || (!cfg.multi_source
+                    && (source.bps.is_some() || res.error_kind == TunnelErrorKind::ProxyLayer))
+            {
                 break;
             }
+            self.progress(false);
+        }
+
+        let score = median(&speeds);
+        if !self.cancel.is_cancelled()
+            && cfg.early_stop_count > 0
+            && score.is_some_and(|bps| bytes_to_mbs(bps, 1000.0) >= cfg.early_stop_min_mbs.max(0.0))
+        {
+            let mut g = self.engine.inner.lock().unwrap();
+            g.fast_found += 1;
+            g.early_stopped = g.fast_found >= cfg.early_stop_count;
         }
         self.settle(i, |r| {
-            r.download_bytes = consumed;
             if self.cancel.is_cancelled() {
                 r.abort();
+            } else if let Some(bps) = score {
+                r.download_bps = Some(bps);
+                r.status = "done".into();
             } else {
                 r.fail(last_error.unwrap_or_else(|| "下载未取得有效样本".into()));
             }
@@ -1088,6 +1244,154 @@ mod tests {
             origin: "inline".to_string(),
             raw: Mapping::new(),
         }
+    }
+
+    #[test]
+    fn existing_profiles_and_results_keep_their_defaults() {
+        let cfg: SpeedTestConfig = serde_json::from_str("{}").unwrap();
+        assert!(!cfg.compare_native && !cfg.multi_source);
+        assert_eq!(cfg.download_warmup_ms, 0);
+        let mut saved =
+            serde_json::to_value(NodeResult::pending(&mk_proxy("test", "localhost"), 443)).unwrap();
+        for key in [
+            "nativeLatency",
+            "nativeError",
+            "curveBps",
+            "peakBps",
+            "stableBps",
+            "sourceSamples",
+        ] {
+            assert!(saved.as_object_mut().unwrap().remove(key).is_some());
+        }
+        let loaded: NodeResult = serde_json::from_value(saved).unwrap();
+        assert!(loaded.source_samples.is_empty() && loaded.curve_bps.is_empty());
+        assert!(loaded.native_latency.is_none() && loaded.stable_bps.is_none());
+    }
+
+    #[test]
+    fn multi_source_is_independent_of_fallback_and_splits_the_reservation() {
+        let mut config = SpeedTestConfig {
+            download_url: DEFAULT_DOWNLOAD_URLS[1].into(),
+            download_fallback: false,
+            max_download_fallbacks: 0,
+            ..Default::default()
+        };
+        assert_eq!(download_urls(&config), vec![DEFAULT_DOWNLOAD_URLS[1]]);
+        config.multi_source = true;
+        assert_eq!(
+            download_urls(&config),
+            vec![
+                DEFAULT_DOWNLOAD_URLS[1],
+                DEFAULT_DOWNLOAD_URLS[0],
+                DEFAULT_DOWNLOAD_URLS[2]
+            ]
+        );
+        for budget in [1, 7, 1024, 10_000_000, u64::MAX - 1] {
+            let grants: Vec<_> = (0..3)
+                .map(|i| source_allowance(budget, i, 3).unwrap())
+                .collect();
+            assert_eq!(grants.iter().sum::<u64>(), budget);
+            assert!(grants[0] - grants[2] <= 1);
+        }
+        assert_eq!(source_allowance(u64::MAX, 0, 3), None);
+    }
+
+    #[tokio::test]
+    async fn multi_source_live_progress_counts_partial_traffic_once_and_scores_valid_sources() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let signal = Arc::new(tokio::sync::Notify::new());
+        let release_body = signal.clone();
+        let server = tokio::spawn(async move {
+            for index in 0..3 {
+                let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                for connect in [true, false] {
+                    let mut headers = String::new();
+                    while !headers.ends_with("\r\n\r\n") {
+                        assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+                    }
+                    if connect {
+                        assert!(headers.starts_with("CONNECT "));
+                        stream
+                            .get_mut()
+                            .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+                            .await
+                            .unwrap();
+                    } else {
+                        let limit = if index == 0 { 4 } else { 3 };
+                        assert!(headers
+                            .to_lowercase()
+                            .contains(&format!("range: bytes=0-{limit}")));
+                    }
+                }
+                let response: &[u8] = match index {
+                    0 => b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\na",
+                    1 => b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nxy",
+                    _ => b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone",
+                };
+                stream.get_mut().write_all(response).await.unwrap();
+                if index == 0 {
+                    // Wait for an actual snapshot before allowing the first source to finish.
+                    release_body.notified().await;
+                    stream.get_mut().write_all(b"bcde").await.unwrap();
+                }
+            }
+        });
+        let config = SpeedTestConfig {
+            multi_source: true,
+            download_max_bytes: 100,
+            early_stop_count: 2,
+            early_stop_min_mbs: 0.0,
+            ..Default::default()
+        };
+        let engine = SpeedTestEngine::new();
+        let budget = Arc::new(TrafficBudget::new(13));
+        let node = NodeResult::pending(&mk_proxy("test", "localhost"), 443);
+        *engine.inner.lock().unwrap() = EngineInner::new(vec![Arc::new(node)], budget.clone());
+        let cancel = CancellationToken::new();
+        let observed = signal.clone();
+        let emit = move |event| {
+            if let EngineEvent::Progress(p) = event {
+                let row = &p.results[0];
+                if row.status == "download" && row.download_bytes == 1 && !row.curve_bps.is_empty()
+                {
+                    assert_eq!(p.total_bytes_used, 1);
+                    assert_eq!(p.phase_done, 0);
+                    assert_eq!(row.curve_bps[0], 4.0);
+                    observed.notify_one();
+                }
+            }
+        };
+        let session = Session {
+            engine: &engine,
+            config: &config,
+            cancel: &cancel,
+            emit: &emit,
+            budget: &budget,
+            ports: &[port],
+        };
+        session.phase(Phase::Download, 1);
+        let urls = ["http://a.invalid", "http://b.invalid", "http://c.invalid"];
+        tokio::time::timeout(Duration::from_secs(6), session.download(0, &urls))
+            .await
+            .unwrap();
+        server.await.unwrap();
+        let snap = engine.snapshot();
+        let row = &snap.results[0];
+        assert_eq!(snap.total_bytes_used, 11);
+        assert_eq!(row.download_bytes, 11);
+        assert_eq!(row.status, "done");
+        assert_eq!(row.source_samples.len(), 3);
+        assert_eq!(row.source_samples[1].bytes, 2);
+        assert!(row.source_samples[1].error.is_some() && row.source_samples[1].bps.is_none());
+        let expected =
+            (row.source_samples[0].bps.unwrap() + row.source_samples[2].bps.unwrap()) / 2.0;
+        assert_eq!(row.download_bps, Some(expected));
+        assert_eq!(row.stable_bps, median(&row.curve_bps));
+        assert_eq!(row.peak_bps, row.curve_bps.iter().copied().reduce(f64::max));
+        assert!(!snap.early_stopped);
+        assert_eq!(snap.phase_done, 1);
     }
 
     #[test]

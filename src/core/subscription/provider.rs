@@ -10,6 +10,8 @@ use std::path::Path;
 pub(super) struct Batch {
     pub origin: String,
     pub entries: Vec<Mapping>,
+    pub raw_count: usize,
+    pub filtered: usize,
     pub warnings: Vec<String>,
 }
 
@@ -29,6 +31,8 @@ pub(super) async fn load(
     let mut batch = Batch {
         origin,
         entries: Vec::new(),
+        raw_count: 0,
+        filtered: 0,
         warnings: Vec::new(),
     };
     if let Err(reason) = batch.read(definition, user_agent, base_dir).await {
@@ -56,9 +60,13 @@ impl Batch {
             payload.as_sequence().ok_or("payload 必须为数组")?
         } else {
             let text = self.fetch(config, ua, base_dir).await?;
-            doc = parse_document(&text, "Provider").map_err(|e| e.to_string())?;
+            let (parsed, rejected) =
+                parse_document(&text, "Provider").map_err(|e| e.to_string())?;
+            self.raw_count += rejected;
+            doc = parsed;
             proxy_list(&doc).ok_or("未找到 proxies 数组")?
         };
+        self.raw_count += entries.len();
         for value in entries {
             let Some(node) = value.as_mapping() else {
                 continue;
@@ -69,6 +77,7 @@ impl Batch {
             if include.as_ref().is_some_and(|re| !re.is_match(name))
                 || exclude.as_ref().is_some_and(|re| re.is_match(name))
             {
+                self.filtered += 1;
                 continue;
             }
             let mut entry = node.clone();

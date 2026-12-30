@@ -1,6 +1,6 @@
 [package]
 name = "clash-nodepilot"
-version = "2.6.0"
+version = "2.7.0"
 edition = "2021"
 description = "Clash/Mihomo 节点测速、流媒体与 AI 解锁及 IP 纯净度筛选工具 — 跨平台 Rust 原生 GUI + CLI"
 license = "GPL-3.0"

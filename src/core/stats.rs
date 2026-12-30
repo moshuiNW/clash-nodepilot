@@ -1,5 +1,35 @@
 // Shared statistics, formatting, and filename helpers.
 
+/// Keep input order. Unresolved IPs never form a group, even if both are unknown.
+/// Use the original row index to break ties independently of the current table sort.
+pub fn fastest_indices(rows: &[super::engine::NodeResult], indices: &[usize]) -> Vec<usize> {
+    use std::{collections::HashMap, net::IpAddr};
+    let ip = |i: usize| {
+        rows.get(i)?
+            .ip_info
+            .as_ref()?
+            .ip
+            .parse::<IpAddr>()
+            .ok()
+            .map(|a| a.to_canonical())
+    };
+    let speed = |i: usize| rows[i].download_bps.filter(|v| v.is_finite()).unwrap_or(0.);
+    let mut best = HashMap::new();
+    for &i in indices {
+        if let Some(key) = ip(i) {
+            let old = best.entry(key).or_insert(i);
+            if speed(i) > speed(*old) || (speed(i) == speed(*old) && i < *old) {
+                *old = i;
+            }
+        }
+    }
+    indices
+        .iter()
+        .copied()
+        .filter(|&i| i < rows.len() && ip(i).is_none_or(|a| best[&a] == i))
+        .collect()
+}
+
 pub fn median(values: &[f64]) -> Option<f64> {
     let mut xs: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
     if xs.is_empty() {
@@ -137,6 +167,30 @@ pub fn sanitize_filename(name: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn fastest_exit_is_selected_only_within_candidates() {
+        use crate::core::{engine::NodeResult, subscription::ProxyEntry};
+        let p = ProxyEntry {
+            name: "demo".into(),
+            server: "test".into(),
+            proxy_type: "http".into(),
+            port: 80,
+            origin: String::new(),
+            raw: Default::default(),
+        };
+        let mut rows = vec![NodeResult::pending(&p, 80); 6];
+        for (i, ip) in ["192.0.2.1", "::ffff:192.0.2.1", "192.0.2.1", "::1"]
+            .iter()
+            .enumerate()
+        {
+            rows[i].ip_info =
+                Some(serde_json::from_value(serde_json::json!({"ip":ip,"label":""})).unwrap());
+            rows[i].download_bps = Some(if i == 0 { 1. } else { 2. });
+        }
+        assert_eq!(fastest_indices(&rows, &[4, 3, 2, 1, 0, 5]), [4, 3, 1, 5]);
+        assert_eq!(fastest_indices(&rows, &[0, 5]), [0, 5]);
+        assert_eq!(fastest_indices(&rows, &[2, 0]), [2]);
+    }
     #[test]
     fn test_median_and_stdevs() {
         assert_eq!(median(&[30.0, 10.0, 20.0]), Some(20.0));

@@ -7,8 +7,9 @@ use crate::core::{
     exporter::{default_export_name, write_export, ExportOptions},
     finder::find_core,
     manager::validate_config_with_core,
+    measurement::{DownloadSource, SpeedUnit},
     server::start_local_sub_server,
-    stats::{fmt_bytes, fmt_speed},
+    stats::{fastest_indices, fmt_bytes},
     unlock::list_services,
     workflow::{execute, prepare_export, RunEvent, TestRequest},
 };
@@ -62,7 +63,27 @@ pub struct TestArgs {
     #[arg(long, default_value = "clash-verge/1.3.8")]
     pub ua: String,
 
-    /// 启动测速前按 server:port:type 去重
+    /// 下载源，multi 取三个来源中有效速度的中位数
+    #[arg(long, value_enum, default_value = "auto")]
+    pub download_source: DownloadSource,
+
+    /// 每源下载预热毫秒数，计入预算（0 至 5000）
+    #[arg(long,default_value_t=500,value_parser=clap::value_parser!(u64).range(0..=5000))]
+    pub warmup_ms: u64,
+
+    /// 额外显示 Mihomo 原生延迟，筛选仍使用 HTTP 探测结果
+    #[arg(long)]
+    pub compare_native: bool,
+
+    /// 文本表格的速度单位，JSON 始终为字节每秒
+    #[arg(long, value_enum, default_value = "mib")]
+    pub unit: SpeedUnit,
+
+    /// 导出时每个已知出口 IP 只保留最快的候选节点，需启用 --ip-quality
+    #[arg(long)]
+    pub fastest_per_ip: bool,
+
+    /// 启动前按完整连接配置去重，忽略显示名
     #[arg(long)]
     pub dedup: bool,
 
@@ -249,6 +270,10 @@ fn mib(value: u64) -> Result<u64> {
 impl TestArgs {
     fn settings(&self) -> Result<(SpeedTestConfig, CompiledFilters)> {
         ensure!(
+            !self.fastest_per_ip || self.ip_quality,
+            "--fastest-per-ip 需同时启用 --ip-quality"
+        );
+        ensure!(
             !self.exclude_datacenter || self.ip_quality,
             "--exclude-datacenter 需同时启用 --ip-quality"
         );
@@ -298,7 +323,9 @@ impl TestArgs {
             ..Default::default()
         })
         .map_err(anyhow::Error::msg)?;
-        let config = SpeedTestConfig {
+        let mut config = SpeedTestConfig {
+            compare_native: self.compare_native,
+            download_warmup_ms: self.warmup_ms,
             latency_concurrency: self.latency_conc,
             download_concurrency: self.download_conc,
             download_streams: self.download_streams,
@@ -319,6 +346,7 @@ impl TestArgs {
             verify_tls: !self.insecure_tls,
             ..Default::default()
         };
+        self.download_source.apply(&mut config);
         Ok((config, filters))
     }
 }
@@ -338,7 +366,7 @@ fn column(s: &str, width: usize) -> String {
     text
 }
 
-fn print_results(rows: &[NodeResult]) {
+fn print_results(rows: &[NodeResult], unit: SpeedUnit) {
     println!(
         "{}  {}  {}  {}  {}  {}  状态 / 出口 / 服务",
         column("节点名称", 30),
@@ -351,7 +379,7 @@ fn print_results(rows: &[NodeResult]) {
     for r in rows {
         let speed = |x: Option<f64>| {
             x.filter(|v| *v > 0.0)
-                .map(fmt_speed)
+                .map(|v| unit.speed(v))
                 .unwrap_or_else(|| "—".into())
         };
         let mut notes = vec![match r.status.as_str() {
@@ -361,6 +389,19 @@ fn print_results(rows: &[NodeResult]) {
             _ => "失败",
         }
         .to_owned()];
+        if let Some(ms) = r.native_latency {
+            notes.push(format!("内核 {ms}ms"));
+        }
+        if let Some(msg) = &r.native_error {
+            notes.push(format!("内核延迟未取得 · {msg}"));
+        }
+        if r.peak_bps.is_some() {
+            notes.push(format!(
+                "峰值 {} / 稳定 {}",
+                speed(r.peak_bps),
+                speed(r.stable_bps)
+            ));
+        }
         if let Some(error) = &r.error {
             notes.push(redact(error));
         }
@@ -462,7 +503,18 @@ async fn run_requested_test(
         move |ev| match ev {
             RunEvent::Log(m) => eprintln!("  {m}"),
             RunEvent::Starting(n) => eprintln!("启动内核 · {n} 个节点"),
-            RunEvent::Loaded { doc, proxies, .. } => *source.lock().unwrap() = Some((doc, proxies)),
+            RunEvent::Loaded {
+                doc,
+                proxies,
+                counts,
+                ..
+            } => {
+                eprintln!(
+                    "解析 {} · 重复 {} · 限量跳过 {} · 未就绪 {}",
+                    counts.parsed, counts.duplicates, counts.limited, counts.unavailable
+                );
+                *source.lock().unwrap() = Some((doc, proxies, counts));
+            }
             RunEvent::Engine(e) => report_event(e),
         },
         SpeedTestEngine::new().summary_only(),
@@ -484,12 +536,25 @@ async fn run_requested_test(
             .unwrap_or(-1.)
             .total_cmp(&a.download_bps.unwrap_or(-1.))
     });
+    let (doc, proxies, imports) = loaded.lock().unwrap().take().context("未加载原始订阅")?;
     if args.json {
-        println!("{}", serde_json::to_string(&snap)?);
+        #[derive(serde::Serialize)]
+        struct Report<'a> {
+            #[serde(flatten)]
+            snapshot: &'a crate::core::engine::TestSnapshot,
+            imports: crate::core::workflow::ImportCounts,
+        }
+        println!(
+            "{}",
+            serde_json::to_string(&Report {
+                snapshot: &snap,
+                imports
+            })?
+        );
     } else {
-        print_results(&snap.results);
+        print_results(&snap.results, args.unit);
     }
-    let filtered: Vec<_> = snap
+    let mut filtered: Vec<_> = snap
         .results
         .into_iter()
         .filter(|r| {
@@ -499,7 +564,16 @@ async fn run_requested_test(
                     || (args.include_skipped && r.status == "skipped" && r.latency.is_some()))
         })
         .collect();
-    let (doc, proxies) = loaded.lock().unwrap().take().context("未加载原始订阅")?;
+    if args.fastest_per_ip {
+        let keep = fastest_indices(&filtered, &(0..filtered.len()).collect::<Vec<_>>());
+        eprintln!("同出口 IP 移除 {} 个候选节点", filtered.len() - keep.len());
+        let mut retained = keep.into_iter().peekable();
+        filtered = filtered
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, r)| retained.next_if_eq(&i).map(|_| r))
+            .collect();
+    }
     let options = ExportOptions {
         proxies: &proxies,
         group_name: args.group_name.trim(),
@@ -567,6 +641,7 @@ mod tests {
             &["--require-unlock", "netflix"],
             &["--unlock", "--require-unlock", "spotify"],
             &["--exclude-datacenter"],
+            &["--fastest-per-ip"],
             &["--unlock", "--unlock-services", "invalid"],
             &[
                 "--unlock",

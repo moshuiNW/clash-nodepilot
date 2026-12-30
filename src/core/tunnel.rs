@@ -2,7 +2,7 @@
 // Zero-OpenSSL HTTP CONNECT tunneling client on top of tokio + rustls + hyper.
 // Each request targets one mihomo listener port bound to exactly one proxy node.
 use bytes::Bytes;
-use futures::stream::{self, FuturesUnordered, StreamExt};
+use futures::stream;
 use http_body_util::{BodyExt, Empty, Full, StreamBody};
 use hyper::body::Frame;
 use hyper::client::conn::http1;
@@ -22,6 +22,10 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use url::Url;
+
+mod sampler;
+pub(crate) use sampler::sampled_download_multi;
+use sampler::Meter;
 
 const MAX_HEADER_BUF: usize = 256 * 1024;
 const DEFAULT_UA: &str = concat!("clash-nodepilot/", env!("CARGO_PKG_VERSION"));
@@ -435,6 +439,24 @@ pub async fn timed_download_with_opts(
     verify_tls: bool,
     cancel: &CancellationToken,
 ) -> DownloadResult {
+    download_stream(
+        url_str, port, timeout_ms, max_bytes, max_ms, headers, verify_tls, cancel, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_stream(
+    url_str: &str,
+    port: u16,
+    timeout_ms: u64,
+    max_bytes: Option<u64>,
+    max_ms: Option<u64>,
+    headers: &[(&str, &str)],
+    verify_tls: bool,
+    cancel: &CancellationToken,
+    meter: Option<(&Meter, usize)>,
+) -> DownloadResult {
     if max_bytes == Some(0) {
         return DownloadResult::empty();
     }
@@ -477,6 +499,7 @@ pub async fn timed_download_with_opts(
             cancel,
             started,
             &mut received,
+            meter,
         );
 
         let outcome = tokio::select! {
@@ -534,59 +557,20 @@ pub async fn timed_download_multi(
     verify_tls: bool,
     cancel: &CancellationToken,
 ) -> DownloadResult {
-    if max_bytes_total == Some(0) {
-        return DownloadResult::empty();
-    }
-    let started = Instant::now();
-    let mut futs = FuturesUnordered::new();
-    for limit in stream_limits(streams, max_bytes_total) {
-        futs.push(timed_download_with_opts(
-            url_str,
-            port,
-            timeout_ms,
-            limit,
-            max_ms,
-            &[],
-            verify_tls,
-            cancel,
-        ));
-    }
-
-    let mut agg = DownloadResult::empty();
-    let mut last_byte_ms: f64 = 0.0;
-    while let Some(res) = futs.next().await {
-        agg.aborted |= res.aborted;
-        // Include partial reads in the quota even if the stream later failed.
-        agg.bytes = agg.bytes.saturating_add(res.bytes);
-        if res.ok && res.bytes > 0 {
-            agg.ok = true;
-            agg.status = res.status;
-            agg.sample_bytes += res.bytes;
-            // Stream starts can be staggered. Account from the first response to
-            // the last successful byte, not just the longest single stream.
-            let finished = started.elapsed().as_secs_f64() * 1000.0;
-            let first = (finished - res.transfer_ms).max(0.0);
-            agg.ttfb_ms = Some(agg.ttfb_ms.map_or(first, |v| v.min(first)));
-            last_byte_ms = last_byte_ms.max(finished);
-        } else if !agg.ok && agg.error.is_none() {
-            agg.error = res.error;
-            agg.error_kind = res.error_kind;
-            agg.status = res.status;
-        }
-    }
-
-    agg.total_ms = if agg.ok {
-        last_byte_ms
-    } else {
-        started.elapsed().as_secs_f64() * 1000.0
-    };
-    agg.transfer_ms = (last_byte_ms - agg.ttfb_ms.unwrap_or(0.0)).max(0.0);
-    agg.ok &= !agg.aborted;
-    if agg.ok {
-        agg.error = None;
-        agg.error_kind = TunnelErrorKind::None;
-    }
-    agg
+    sampled_download_multi(
+        url_str,
+        port,
+        streams,
+        timeout_ms,
+        max_bytes_total,
+        max_ms,
+        verify_tls,
+        cancel,
+        0,
+        |_| {},
+    )
+    .await
+    .outcome
 }
 
 /// Split one reservation exactly, reducing the connection count for tiny budgets.
@@ -618,6 +602,7 @@ async fn timed_download_once(
     cancel: &CancellationToken,
     started: Instant,
     received: &mut u64,
+    meter: Option<(&Meter, usize)>,
 ) -> DownloadStep {
     let mut result = DownloadResult::empty();
     let Ok(url) = Url::parse(url_str) else {
@@ -749,7 +734,10 @@ async fn timed_download_once(
 
     let mut body = resp.into_body();
     let elapsed_limit = Duration::from_millis(max_ms.unwrap_or(u64::MAX)).min(remaining_budget);
-    let window = tokio::time::sleep(elapsed_limit);
+    let window = match meter {
+        Some((shared, _)) if max_ms.is_some() => shared.window(elapsed_limit),
+        _ => tokio::time::sleep(elapsed_limit),
+    };
     tokio::pin!(window);
     loop {
         let next = tokio::select! {
@@ -773,7 +761,11 @@ async fn timed_download_once(
                 if let Some(chunk) = frame.data_ref() {
                     // This is the accepted HTTP payload, not a wire-level meter.
                     let remaining = max_bytes.unwrap_or(u64::MAX) - result.bytes;
-                    result.bytes += remaining.min(chunk.len() as u64);
+                    let accepted = remaining.min(chunk.len() as u64);
+                    if let Some((meter, stream)) = meter {
+                        meter.record(stream, accepted);
+                    }
+                    result.bytes += accepted;
                     *received = result.bytes;
                     if Some(result.bytes) == max_bytes {
                         break;
@@ -1394,6 +1386,13 @@ mod tests {
     async fn fixture(
         responses: Vec<(&'static [u8], usize)>,
     ) -> (u16, tokio::task::JoinHandle<String>) {
+        fixture_with_pause(responses, None).await
+    }
+
+    async fn fixture_with_pause(
+        responses: Vec<(&'static [u8], usize)>,
+        pause: Option<CancellationToken>,
+    ) -> (u16, tokio::task::JoinHandle<String>) {
         use tokio::io::{AsyncBufReadExt, BufReader};
         async fn headers(stream: &mut BufReader<TcpStream>) -> String {
             let mut text = String::new();
@@ -1417,6 +1416,9 @@ mod tests {
                 let request = headers(&mut stream).await;
                 stream.read_exact(&mut vec![0u8; read_body]).await.unwrap();
                 stream.get_mut().write_all(response).await.unwrap();
+                if let Some(token) = &pause {
+                    token.cancelled().await;
+                }
                 requests.push_str(&request.to_lowercase());
             }
             requests
@@ -1473,6 +1475,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancellation_during_warmup_keeps_traffic_and_discards_the_sample() {
+        let cancel = CancellationToken::new();
+        let (port, task) = fixture_with_pause(
+            vec![(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nabc", 0)],
+            Some(cancel.clone()),
+        )
+        .await;
+        let source = sampled_download_multi(
+            "http://local.invalid/",
+            port,
+            1,
+            3000,
+            Some(20),
+            Some(2500),
+            true,
+            &cancel,
+            1500,
+            |update| {
+                if update.bytes > 0 {
+                    assert_eq!(update.warmup_bytes, 3);
+                    assert!(update.curve_bps.is_empty());
+                    cancel.cancel();
+                }
+            },
+        )
+        .await;
+        assert!(source.outcome.aborted);
+        assert_eq!(source.outcome.bytes, 3);
+        assert_eq!(source.warmup_bytes, 3);
+        assert!(source.curve_bps.is_empty());
+        assert!(source.bps.is_none());
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn rejected_upload_reports_consumed_body() {
         let (port, task) = fixture(vec![(
             b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n",
@@ -1494,7 +1531,15 @@ mod tests {
     }
 
     async fn run_one(port: u16) -> crate::core::engine::TestSnapshot {
-        use crate::core::engine::{SpeedTestConfig, SpeedTestEngine};
+        run_fixture(port, crate::core::engine::SpeedTestEngine::new(), false).await
+    }
+
+    async fn run_fixture(
+        port: u16,
+        engine: crate::core::engine::SpeedTestEngine,
+        compare_native: bool,
+    ) -> crate::core::engine::TestSnapshot {
+        use crate::core::engine::SpeedTestConfig;
         use crate::core::subscription::ProxyEntry;
         let node = ProxyEntry {
             name: "sample".into(),
@@ -1506,6 +1551,7 @@ mod tests {
         };
         let config = SpeedTestConfig {
             latency_rounds: 1,
+            compare_native,
             latency_warmup: false,
             latency_retry: false,
             latency_url: "http://latency.invalid/".into(),
@@ -1518,7 +1564,7 @@ mod tests {
             total_traffic_cap_bytes: 7,
             ..Default::default()
         };
-        SpeedTestEngine::new()
+        engine
             .run(
                 vec![node],
                 HashMap::from([("sample".into(), port)]),
@@ -1527,6 +1573,60 @@ mod tests {
                 |_| {},
             )
             .await
+    }
+
+    #[tokio::test]
+    async fn native_delay_is_diagnostic_even_when_http_probe_failed() {
+        use crate::core::engine::SpeedTestEngine;
+        use crate::core::manager::{NativeProbe, StartedCore};
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let (port, task) = fixture(vec![(
+            b"HTTP/1.1 502 Error\r\nContent-Length: 0\r\n\r\n",
+            0,
+        )])
+        .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = NativeProbe::new(&StartedCore {
+            port_map: HashMap::from([("sample".into(), port)]),
+            api_port: listener.local_addr().unwrap().port(),
+            api_secret: "fixture".into(),
+            mixed_port: 0,
+        })
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+            }
+            assert!(headers.starts_with("GET /proxies/sample/delay?"));
+            stream
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{\"delay\":17}")
+                .await
+                .unwrap();
+        });
+        let snap = run_fixture(port, SpeedTestEngine::new().with_native(api), true).await;
+        assert_eq!(snap.results[0].native_latency, Some(17));
+        assert!(snap.results[0].native_error.is_none());
+        assert!(snap.results[0].latency.is_none());
+        assert_eq!(snap.usable, 0);
+        task.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_native_controller_does_not_invalidate_http_results() {
+        let (port, task) = fixture(vec![
+            (b"HTTP/1.1 204 No Content\r\n\r\n", 0),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n1234567", 0),
+        ])
+        .await;
+        let snap = run_fixture(port, crate::core::engine::SpeedTestEngine::new(), true).await;
+        task.await.unwrap();
+        assert!(snap.results[0].native_error.is_some());
+        assert!(snap.results[0].latency.is_some());
+        assert_eq!(snap.usable, 1);
     }
 
     #[tokio::test]

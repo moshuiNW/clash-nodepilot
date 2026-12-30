@@ -1,3 +1,5 @@
+pub(super) mod curve;
+mod table;
 use super::*;
 
 pub(super) fn status(row: &NodeResult, p: Palette) -> (&'static str, Color32) {
@@ -7,7 +9,7 @@ pub(super) fn status(row: &NodeResult, p: Palette) -> (&'static str, Color32) {
         "latency-done" => ("等待下载", p.muted),
         "download" => ("下载中", p.accent),
         "upload" => ("上传中", p.accent),
-        "skipped" => ("仅延迟", p.warn),
+        "skipped" => (skip_reason(row), p.warn),
         "aborted" => ("已取消", p.muted),
         _ if row.is_failed() => ("失败", p.bad),
         _ if row.is_usable() => ("下载成功", p.ok),
@@ -15,42 +17,82 @@ pub(super) fn status(row: &NodeResult, p: Palette) -> (&'static str, Color32) {
     }
 }
 
-fn speed(v: Option<f64>) -> String {
-    match v {
-        Some(n) if n > 0. && n < 10485.76 => "<0.01".into(),
-        Some(n) if n > 0. => format!("{:.2}", n / 1048576.),
-        _ => "—".into(),
+/// Curves are concatenated in source order. During a new source's warmup
+/// the last sample still belongs to the previous source.
+pub(super) fn live_speed(row: &NodeResult) -> Option<f64> {
+    if row.status != "download"
+        || row.source_samples.last().is_some_and(|s| {
+            s.bps.is_none()
+                && s.error.is_none()
+                && (s.bytes <= s.warmup_bytes || s.transfer_ms < 250.)
+        })
+    {
+        return None;
     }
-}
-fn metric(ui: &mut Ui, s: String, c: Color32) {
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        ui.label(RichText::new(s).color(c).monospace());
-    });
+    row.curve_bps.last().copied()
 }
 
-fn sort_button(ui: &mut Ui, view: &mut View, key: Sort, name: &str, p: Palette) {
-    let layout = if key == Sort::Name {
-        Layout::left_to_right(Align::Center)
+fn skip_reason(row: &NodeResult) -> &'static str {
+    let reason = row.error.as_deref().unwrap_or_default();
+    if reason.contains("早停") || reason.contains("提前停止") {
+        "达标早停"
+    } else if reason.contains("延迟") {
+        "延迟超限"
+    } else if reason.contains("流量") || reason.contains("额度") {
+        "流量受限"
     } else {
-        Layout::right_to_left(Align::Center)
+        "跳过下载"
+    }
+}
+
+fn node_counts(ui: &mut Ui, session: &Session, p: Palette) {
+    let imports = session.imports;
+    let total = session.rows.len();
+    let original = imports.original.max(imports.parsed).max(total);
+    let label = if original > total {
+        format!("列表 {total} / 原始 {original}")
+    } else {
+        format!("共 {total} 个节点")
     };
-    ui.with_layout(layout, |ui| {
-        let active = view.sort == key;
-        let arrow = match (active, view.descending) {
-            (false, _) => "",
-            (true, true) => " ↓",
-            (true, false) => " ↑",
-        };
-        let label = RichText::new(format!("{name}{arrow}"))
-            .size(12.5)
-            .color(if active { p.accent } else { p.muted });
-        if ui.add(Button::new(label).frame(false)).clicked() {
-            view.toggle_sort(key);
+    ui.menu_button(format!("{label} ▾"), |ui| {
+        ui.strong("节点统计");
+        ui.separator();
+        for (name, count) in [
+            ("原始节点条目", original),
+            ("Provider 过滤", imports.provider_filtered),
+            (
+                "无效或不可测",
+                original.saturating_sub(imports.provider_filtered + imports.parsed.max(total)),
+            ),
+            ("解析成功", imports.parsed.max(total)),
+            ("重复连接配置", imports.duplicates),
+            ("超出数量上限", imports.limited),
+            ("列表节点", total),
+            ("内核端口不可用", imports.unavailable),
+        ] {
+            ui.label(format!("{name}    {count}"));
         }
-    });
+        if session.stats.counts[Tab::Skipped as usize] > 0 {
+            ui.separator();
+            ui.label(muted("已测延迟，跳过下载", p));
+            let mut skipped = std::collections::BTreeMap::new();
+            for row in session.rows.iter().filter(|r| r.status == "skipped") {
+                *skipped.entry(skip_reason(row)).or_insert(0usize) += 1;
+            }
+            for (reason, count) in skipped {
+                ui.colored_label(p.warn, format!("{reason}    {count}"));
+            }
+        }
+    })
+    .response
+    .on_hover_text("查看解析、去重、数量限制和跳过原因");
 }
 
 impl NodePilotApp {
+    pub(super) fn can_retest(&self) -> bool {
+        !self.session.running() && !self.exporting && !self.checking && !self.closing
+    }
+
     pub(super) fn footer(&mut self, ctx: &Context, p: Palette) {
         egui::TopBottomPanel::bottom("actions")
             .frame(p.panel())
@@ -64,20 +106,20 @@ impl NodePilotApp {
                         )
                         .changed()
                     {
-                        v.sync_selection();
+                        v.sync_selection(&self.session.rows);
                     }
                     if ui
                         .add_enabled(!v.selected.is_empty(), Button::new("清空勾选"))
                         .clicked()
                     {
-                        v.clear_selection();
+                        v.clear_selection(&self.session.rows);
                     }
                     if v.hidden > 0
                         && ui
                             .small_button(
                                 RichText::new(format!("{} 项未纳入导出", v.hidden)).color(p.warn),
                             )
-                            .on_hover_text("检查当前分类、搜索、导出条件和下载状态")
+                            .on_hover_text("查看分类、搜索、下载状态、导出限制和同 IP 去重情况")
                             .clicked()
                     {
                         self.pane = Some(Pane::Filters);
@@ -133,15 +175,26 @@ impl NodePilotApp {
                             )
                             .on_hover_text("导出范围为当前列表中同时满足导出条件与勾选条件的节点");
                         }
-                        ui.separator();
-                        ui.label(muted(
-                            format!(
-                                "显示 {} / {}",
-                                self.view.visible.len(),
-                                self.session.rows.len()
-                            ),
-                            p,
-                        ));
+                        if !self.view.redundant.is_empty() {
+                            ui.label(muted(
+                                format!("同 IP 去除 {}", self.view.redundant.len()),
+                                p,
+                            ))
+                            .on_hover_text(
+                                "符合条件的同一出口 IP 只导出下载最快的节点，列表保留全部结果",
+                            );
+                        }
+                        if ui.available_width() > 145. {
+                            ui.separator();
+                            ui.label(muted(
+                                format!(
+                                    "显示 {} / {}",
+                                    self.view.visible.len(),
+                                    self.session.rows.len()
+                                ),
+                                p,
+                            ));
+                        }
                     });
                 });
             });
@@ -152,7 +205,7 @@ impl NodePilotApp {
         let running = s.running();
         let elapsed = s
             .started
-            .map(|t| t.elapsed())
+            .map(|t| s.prior_elapsed.saturating_add(t.elapsed()))
             .unwrap_or(s.elapsed)
             .as_secs();
         let elapsed = format!("{:02}:{:02}", elapsed / 60, elapsed % 60);
@@ -175,7 +228,22 @@ impl NodePilotApp {
                 ui.label(RichText::new(format!("{} / {}", s.done, s.total)).color(p.accent));
             }
             ui.label(muted(elapsed, p));
-            if !running {
+            if let Some(row) = s.stats.live.filter(|_| running).and_then(|i| s.rows.get(i)) {
+                let space = (ui.available_width() - 454.).min(300.);
+                if space > 166. {
+                    if space >= 222. {
+                        ui.add_sized(
+                            [space - 172., 24.],
+                            egui::Label::new(muted(&row.name, p)).truncate(),
+                        )
+                        .on_hover_text(&row.name);
+                    }
+                    curve::draw(ui, row, &self.prefs, p, Vec2::new(58., 23.));
+                    if let Some(speed) = live_speed(row) {
+                        ui.colored_label(p.accent, self.prefs.unit.speed(speed));
+                    }
+                }
+            } else if !running {
                 ui.add_sized(
                     [ui.available_width().min(220.), 22.],
                     egui::Label::new(muted(&s.source_label, p)).truncate(),
@@ -199,6 +267,8 @@ impl NodePilotApp {
                 {
                     self.setup = true;
                 }
+                ui.separator();
+                self.prefs.unit.picker(ui);
                 ui.separator();
                 ui.label(
                     RichText::new(format!("测速流量  {}{budget}", fmt_bytes(s.bytes)))
@@ -243,7 +313,7 @@ impl NodePilotApp {
             }
         }
         ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("共 {} 个节点", counts[0]));
+            node_counts(ui, s, p);
             ui.separator();
             for (text, i, color) in [
                 ("下载成功", 1, p.ok),
@@ -272,8 +342,8 @@ impl NodePilotApp {
                 ui.label(muted(
                     format!(
                         "平均 {}  ·  最快 {}",
-                        fmt_speed(s.stats.mean),
-                        fmt_speed(s.stats.peak)
+                        self.prefs.unit.speed(s.stats.mean),
+                        self.prefs.unit.speed(s.stats.peak)
                     ),
                     p,
                 ));
@@ -283,6 +353,10 @@ impl NodePilotApp {
 
     fn toolbar(&mut self, ui: &mut Ui, p: Palette) {
         let v = &mut self.view;
+        if v.tab == Tab::Cancelled && self.session.stats.counts[Tab::Cancelled as usize] == 0 {
+            v.tab = Tab::All;
+            v.dirty = true;
+        }
         ui.horizontal_wrapped(|ui| {
             for (key, name) in [
                 (Tab::All, "全部"),
@@ -329,7 +403,8 @@ impl NodePilotApp {
                             .take(6)
                             .collect::<String>()
                     )
-                } else if self.prefs.exclude_datacenter
+                } else if self.prefs.fastest_per_ip
+                    || self.prefs.exclude_datacenter
                     || !self.prefs.include_regex.is_empty()
                     || !self.prefs.exclude_regex.is_empty()
                     || !matches!(self.prefs.min_download_filter.trim(), "" | "0")
@@ -349,17 +424,13 @@ impl NodePilotApp {
                 .on_hover_text("勾选当前分类和搜索结果，导出仍应用筛选条件")
                 .clicked()
             {
-                v.select_visible();
+                v.select_visible(&self.session.rows);
             }
             if ui
-                .add_enabled(v.eligible.iter().any(|b| *b), Button::new("仅选可导出项"))
+                .add_enabled(v.has_eligible, Button::new("仅选可导出项"))
                 .clicked()
             {
-                v.selected.clear();
-                v.selected
-                    .extend(v.visible.iter().copied().filter(|&i| v.eligible[i]));
-                v.only_selected = true;
-                v.sync_selection();
+                v.select_exportable(&self.session.rows);
             }
         });
     }
@@ -383,250 +454,6 @@ impl NodePilotApp {
             return;
         }
 
-        let wide = ui.available_width()
-            > if self.session.ip_enabled {
-                1120.
-            } else {
-                1010.
-            };
-        let view = &mut self.view;
-        let session = &self.session;
-        let mut detail = None;
-        let mut selection_changed = false;
-        Frame::new()
-            .fill(p.card)
-            .stroke(Stroke::new(1_f32, p.border))
-            .corner_radius(9)
-            .inner_margin(Margin::symmetric(10, 5))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8., 4.);
-                ui.spacing_mut().button_padding = Vec2::new(3., 2.);
-                ui.spacing_mut().icon_width = 17.;
-                let ink = if self.prefs.dark_mode {
-                    Color32::from_rgb(26, 58, 76)
-                } else {
-                    Color32::from_rgb(213, 234, 250)
-                };
-                ui.visuals_mut().selection.bg_fill = ink;
-                let mut table = TableBuilder::new(ui)
-                    .id_salt(("nodes", wide, session.ip_enabled))
-                    .striped(true)
-                    .min_scrolled_height(32.)
-                    .cell_layout(Layout::left_to_right(Align::Center))
-                    .column(Column::exact(24.))
-                    .column(Column::remainder().at_least(140.).clip(true))
-                    .column(Column::exact(62.))
-                    .column(Column::exact(64.));
-                if wide {
-                    table = table.column(Column::exact(64.)).column(Column::exact(68.));
-                }
-                if session.ip_enabled {
-                    table = table.column(Column::exact(if wide { 143. } else { 121. }));
-                }
-                table
-                    .column(Column::exact(if wide { 152. } else { 97. }))
-                    .column(Column::exact(93.))
-                    .column(Column::exact(78.))
-                    .column(Column::exact(72.))
-                    .column(Column::exact(44.))
-                    .header(30., |mut row| {
-                        row.col(|ui| {
-                            ui.label(muted("选", p));
-                        });
-                        row.col(|ui| sort_button(ui, view, Sort::Name, "节点名称", p));
-                        row.col(|ui| {
-                            ui.label(muted("协议", p));
-                        });
-                        row.col(|ui| sort_button(ui, view, Sort::Latency, "延迟", p));
-                        if wide {
-                            row.col(|ui| sort_button(ui, view, Sort::Jitter, "抖动", p));
-                            row.col(|ui| sort_button(ui, view, Sort::Loss, "失败率", p));
-                        }
-                        if session.ip_enabled {
-                            row.col(|ui| {
-                                ui.add_space(7.);
-                                ui.label(muted("出口 IP", p));
-                            });
-                        }
-                        row.col(|ui| sort_button(ui, view, Sort::Download, "下载 MiB/s", p));
-                        row.col(|ui| sort_button(ui, view, Sort::Upload, "上传 MiB/s", p));
-                        row.col(|ui| {
-                            ui.add_space(7.);
-                            ui.label(muted("测速状态", p));
-                        });
-                        row.col(|ui| {
-                            ui.label(muted("解锁 / 检测", p))
-                                .on_hover_text("完整解锁数 / 已检测服务数");
-                        });
-                        row.col(|_| {});
-                    })
-                    .body(|body| {
-                        body.rows(34., view.visible.len(), |mut row| {
-                            let i = view.visible[row.index()];
-                            let r = &session.rows[i];
-                            let mut checked = view.selected.contains(&i);
-                            row.set_selected(checked);
-                            row.col(|ui| {
-                                let inactive = &mut ui.visuals_mut().widgets.inactive;
-                                inactive.bg_stroke = Stroke::new(1.3_f32, p.muted);
-                                inactive.fg_stroke = Stroke::new(2_f32, p.accent);
-                                inactive.corner_radius = CornerRadius::same(3);
-                                let tip = view.exclusion(r).map_or_else(
-                                    || "勾选此节点".into(),
-                                    |reason| format!("可以勾选，暂不导出 · {reason}"),
-                                );
-                                if ui
-                                    .add_sized(
-                                        [23., 28.],
-                                        egui::Checkbox::without_text(&mut checked),
-                                    )
-                                    .on_hover_text(tip)
-                                    .changed()
-                                {
-                                    if checked {
-                                        view.selected.insert(i);
-                                        view.only_selected = true;
-                                    } else {
-                                        view.selected.remove(&i);
-                                    }
-                                    selection_changed = true;
-                                }
-                            });
-                            row.col(|ui| {
-                                ui.add(
-                                    egui::Label::new(RichText::new(&r.name).strong()).truncate(),
-                                )
-                                .on_hover_text(&r.name);
-                            });
-                            row.col(|ui| {
-                                ui.add(egui::Label::new(muted(&r.proxy_type, p)).truncate())
-                                    .on_hover_text(&r.proxy_type);
-                            });
-                            row.col(|ui| {
-                                metric(
-                                    ui,
-                                    r.latency.map(|n| format!("{n} ms")).unwrap_or("—".into()),
-                                    p.text,
-                                )
-                            });
-                            if wide {
-                                row.col(|ui| {
-                                    metric(
-                                        ui,
-                                        r.jitter.map(|n| format!("{n} ms")).unwrap_or("—".into()),
-                                        p.muted,
-                                    )
-                                });
-                                row.col(|ui| {
-                                    metric(
-                                        ui,
-                                        r.packet_loss
-                                            .map(|n| format!("{n:.0}%"))
-                                            .unwrap_or("—".into()),
-                                        p.muted,
-                                    )
-                                });
-                            }
-                            if session.ip_enabled {
-                                row.col(|ui| {
-                                    ui.add_space(7.);
-                                    if let Some(ip) = &r.ip_info {
-                                        if ui
-                                            .add(
-                                                egui::Label::new(
-                                                    RichText::new(&ip.ip).size(13.).monospace(),
-                                                )
-                                                .truncate()
-                                                .sense(egui::Sense::click()),
-                                            )
-                                            .on_hover_text(format!(
-                                                "{} · {}\n点击复制 IP",
-                                                ip.ip, ip.label
-                                            ))
-                                            .clicked()
-                                        {
-                                            ui.ctx().copy_text(ip.ip.clone());
-                                        }
-                                    } else {
-                                        let (msg, color) = if r.ip_error.is_some() {
-                                            ("查询失败", p.warn)
-                                        } else if session.running()
-                                            && !r.is_failed()
-                                            && r.status != "skipped"
-                                        {
-                                            ("待查询", p.muted)
-                                        } else {
-                                            ("未查询", p.muted)
-                                        };
-                                        ui.colored_label(color, msg)
-                                            .on_hover_text(dialogs::ip_status(r, session));
-                                    }
-                                });
-                            }
-                            row.col(|ui| {
-                                if wide && r.download_bps.is_some_and(|v| v > 0.) {
-                                    ui.add_space(27.);
-                                    let (rect, _) = ui.allocate_exact_size(
-                                        Vec2::new(49., 5.),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().rect_filled(rect, 3, p.border);
-                                    let width = (r.download_bps.unwrap_or_default()
-                                        / session.stats.peak.max(1.))
-                                        as f32;
-                                    ui.painter().rect_filled(
-                                        egui::Rect::from_min_size(
-                                            rect.min,
-                                            Vec2::new(rect.width() * width.min(1.), 5.),
-                                        ),
-                                        3,
-                                        p.accent,
-                                    );
-                                }
-                                metric(ui, speed(r.download_bps), p.accent);
-                            });
-                            row.col(|ui| metric(ui, speed(r.upload_bps), p.text));
-                            row.col(|ui| {
-                                ui.add_space(7.);
-                                let (status, color) = status(r, p);
-                                let label = ui.label(RichText::new(status).size(13.).color(color));
-                                if let Some(err) = &r.error {
-                                    label.on_hover_text(crate::platform::redact(err));
-                                }
-                            });
-                            row.col(|ui| {
-                                let text = r
-                                    .unlock
-                                    .as_ref()
-                                    .map(|u| {
-                                        format!(
-                                            "{} / {}",
-                                            u.iter().filter(|s| s.status == "unlocked").count(),
-                                            u.len()
-                                        )
-                                    })
-                                    .unwrap_or_else(|| "—".into());
-                                ui.label(muted(text, p));
-                            });
-                            row.col(|ui| {
-                                if ui
-                                    .add(
-                                        Button::new(RichText::new("详情").color(p.accent))
-                                            .frame(false),
-                                    )
-                                    .clicked()
-                                {
-                                    detail = Some(i);
-                                }
-                            });
-                        })
-                    });
-            });
-        if selection_changed {
-            view.sync_selection();
-        }
-        if let Some(i) = detail {
-            self.pane = Some(Pane::Detail(i));
-        }
+        self.results_table(ui, p);
     }
 }

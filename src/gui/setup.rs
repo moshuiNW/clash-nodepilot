@@ -8,6 +8,43 @@ fn budget(mib: u64) -> String {
     }
 }
 
+impl SpeedUnit {
+    pub(super) fn picker(&mut self, ui: &mut Ui) {
+        egui::ComboBox::from_id_salt("speed_unit")
+            .width(82.)
+            .selected_text(self.label())
+            .show_ui(ui, |ui| {
+                for unit in [Self::Mebibytes, Self::Megabytes, Self::Megabits] {
+                    ui.selectable_value(self, unit, unit.label());
+                }
+            })
+            .response
+            .on_hover_text("切换显示单位，筛选与早停门槛固定使用 MiB/s");
+    }
+}
+
+fn sources(ui: &mut Ui, prefs: &mut UiPrefs, p: Palette) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(muted("下载源", p));
+        egui::ComboBox::from_id_salt("download_source")
+            .selected_text(prefs.download_source.label())
+            .width(136.)
+            .show_ui(ui, |ui| {
+                for src in DownloadSource::ALL {
+                    ui.selectable_value(&mut prefs.download_source, src, src.label());
+                }
+            });
+        ui.label(muted(
+            match prefs.download_source {
+                DownloadSource::Multi => "Google、Cloudflare、南京大学均分额度，取有效速度中位数",
+                DownloadSource::Auto => "优先 Google，下载失败后尝试备用源",
+                _ => "仅测指定来源，失败时不切换",
+            },
+            p,
+        ));
+    });
+}
+
 impl NodePilotApp {
     pub(super) fn setup_panel(&mut self, ui: &mut Ui, p: Palette) {
         let width = ui.available_width().min(856.);
@@ -92,6 +129,7 @@ impl NodePilotApp {
                         for (key, title) in [
                             (TestPreset::Standard, "标准"),
                             (TestPreset::Turbo, "极速"),
+                            (TestPreset::Precise, "精准"),
                             (TestPreset::Custom, "自定义"),
                         ] {
                             if ui
@@ -110,7 +148,15 @@ impl NodePilotApp {
                             }
                         });
                     });
-                    ui.label(muted(self.prefs.preset_summary(), p));
+                    ui.label(muted(
+                        format!(
+                            "{} · 下载预热 {} ms",
+                            self.prefs.preset_summary(),
+                            self.prefs.download_warmup()
+                        ),
+                        p,
+                    ));
+                    sources(ui, &mut self.prefs, p);
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut self.prefs.upload_enabled, "上传测速");
                         if ui
@@ -121,7 +167,10 @@ impl NodePilotApp {
                             self.pane = Some(Pane::Settings);
                         }
                         ui.checkbox(&mut self.prefs.ip_quality_enabled, "出口 IP 检测");
-                        ui.checkbox(&mut self.prefs.dedup_enabled, "按端点去重");
+                        ui.checkbox(&mut self.prefs.dedup_enabled, "按完整配置去重")
+                            .on_hover_text("仅忽略名称差异，保留同入口的不同线路");
+                        ui.checkbox(&mut self.prefs.compare_native, "内核延迟对照")
+                            .on_hover_text("额外调用 Mihomo 测量同一目标，筛选仍按 HTTP 延迟");
                     });
                     ui.add_space(5.);
                     Frame::new()
@@ -157,6 +206,17 @@ impl NodePilotApp {
                             });
                         });
                     ui.add_space(5.);
+                    if self.prefs.fastest_per_ip && !self.prefs.ip_quality_enabled {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(
+                                p.warn,
+                                "已设同 IP 只留最快。未检测 IP 时，未知出口全部保留。",
+                            );
+                            if ui.small_button("开启出口 IP 检测").clicked() {
+                                self.prefs.ip_quality_enabled = true;
+                            }
+                        });
+                    }
                     if self.prefs.exclude_datacenter && !self.prefs.ip_quality_enabled {
                         ui.horizontal_wrapped(|ui| {
                             ui.colored_label(
@@ -243,25 +303,49 @@ impl NodePilotApp {
                 number!("下载并发", concurrency, 1..=16, " 个");
                 number!("每节点连接数", download_streams, 1..=6, " 条");
                 ui.end_row();
-                number!("单次下载时长", duration_s, 1..=30, " 秒");
+                number!("每源采样时长", duration_s, 1..=30, " 秒");
                 number!("最多测试节点", limit, 0..=50000, " 个");
                 ui.end_row();
                 number!("单节点下载上限", max_download_mb, 0..=10000, " MiB");
                 number!("总流量预算", traffic_cap_mb, 0..=100000, " MiB");
+                ui.end_row();
+                ui.label("下载预热");
+                let mut warm = prefs.download_warmup();
+                if ui
+                    .add_sized(
+                        [112., 26.],
+                        egui::DragValue::new(&mut warm)
+                            .range(0..=5000)
+                            .speed(50)
+                            .suffix(" ms"),
+                    )
+                    .changed()
+                {
+                    prefs.warmup_ms = Some(warm);
+                    custom = true;
+                }
+                ui.label("速度单位");
+                prefs.unit.picker(ui);
                 ui.end_row();
                 number!("达标早停数量", early_stop_count, 0..=50000, " 个");
                 number!("早停最低速度", early_stop_min_mbs, 0.0..=100000.0, " MiB/s");
                 ui.end_row();
             });
         if custom {
-            prefs.preset = TestPreset::Custom;
+            prefs.apply_preset(TestPreset::Custom);
         }
         ui.label(muted(
             "下载并发建议设为 1。早停数量为 0 时关闭，早停门槛与导出条件独立。",
             p,
         ));
+        sources(ui, prefs, p);
+        ui.label(muted(
+            "预热单独计时，消耗下载额度。高速节点可能提前达到上限，按实际采样时间计速。",
+            p,
+        ));
         section(ui, "检测项目", p);
         ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut prefs.compare_native, "内核延迟对照");
             ui.checkbox(&mut prefs.upload_enabled, "上传测速");
             ui.checkbox(&mut prefs.ip_quality_enabled, "出口 IP 检测");
             ui.checkbox(&mut prefs.unlock_enabled, "服务解锁");
@@ -295,7 +379,7 @@ impl NodePilotApp {
         section(ui, "连接与订阅", p);
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut prefs.shuffle_by_subnet, "打散网段");
-            ui.checkbox(&mut prefs.dedup_enabled, "按端点去重");
+            ui.checkbox(&mut prefs.dedup_enabled, "按完整配置去重");
             ui.checkbox(&mut prefs.ipv6_enabled, "启用 IPv6");
             ui.checkbox(&mut prefs.verify_tls, "校验 TLS 证书");
         });
