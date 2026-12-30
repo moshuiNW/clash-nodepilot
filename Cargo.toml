@@ -1,0 +1,48 @@
+[package]
+name = "clash-nodepilot"
+version = "2.3.0"
+edition = "2021"
+description = "Clash/Mihomo 节点测速与筛选工具 — 原生图形界面单文件 Rust 版"
+license = "GPL-3.0"
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+chrono = { version = "0.4", features = ["clock"] }
+clap = { version = "4", features = ["derive", "env"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11"] }
+egui_extras = "0.31"
+futures = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots-no-provider", "rustls-tls-webpki-roots-no-provider", "charset", "http2", "gzip", "deflate"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = "0.26"
+tokio-util = { version = "0.7", features = ["rt"] }
+url = "2"
+webpki-roots = "0.26"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

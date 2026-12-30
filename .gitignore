@@ -1,11 +1,7 @@
-# dependencies
-node_modules/
-
-# local scratch / test output
-_scratch/
-*.log
-shots/
-tests/_exporttest/
+/target/
+*.exe
+*.tmp
+nodepilot_*.yaml
 
 # Local subscription / config files that may contain real credentials.
 # Never commit these: a subscription URL is effectively a password.
@@ -16,10 +12,10 @@ sub*.yml
 result.yaml
 *subscription*.yaml
 *.local.yaml
-!tests/fixtures/sample-subscription.yaml
 
 # editor / OS
 .vscode/
 .idea/
 Thumbs.db
 Desktop.ini
+.DS_Store
